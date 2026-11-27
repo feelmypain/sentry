@@ -1,0 +1,23 @@
+{
+  "_comment": "Copy this to config.json (or point the SENTRY_CONFIG environment variable at another path). This file contains only the database and skill_dir settings; everything else (LLM, etc.) is set via environment variables or in-app settings, not here.",
+
+  "_comment_database": "PostgreSQL connection. Priority: the SENTRY_PG_DSN environment variable > the database section in this file. Choose one of two styles: (A) fill in the individual fields below; (B) provide only a complete connection string in database.dsn.",
+  "database": {
+    "host": "127.0.0.1",
+    "port": 5432,
+    "user": "sentry",
+    "password": "",
+    "dbname": "sentry",
+    "sslmode": "disable"
+  },
+
+  "_comment_database_dsn": "Style (B): remove the database section above and use a full DSN instead. When dsn is non-empty, the individual fields are ignored.",
+  "_example_database_dsn": {
+    "database": {
+      "dsn": "postgres://user:pass@db.example.com:5432/sentry?sslmode=require"
+    }
+  },
+
+  "_comment_skill_dir": "Skill root directory (one skill per subdirectory, each containing SKILL.md). Priority: the SENTRY_SKILL_DIR environment variable > this field > the default (the skills/ directory next to the executable). Leave empty or remove this field to use the default. Relative paths are resolved against the current working directory.",
+  "skill_dir": ""
+}
