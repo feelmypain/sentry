@@ -23,6 +23,8 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  InterceptRule,
+  ReportState,
   ScopeRow,
   Task,
   TaskArchive,
@@ -45,6 +47,8 @@ const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 const mockInterceptHistory = structuredClone(D.interceptHistory);
 const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
+const mockInterceptRules: InterceptRule[] = structuredClone(D.interceptRules);
+const mockTrafficExchanges = structuredClone(D.traffic.exchanges ?? []);
 const mockTasks = structuredClone(D.tasks);
 const mockFindings = structuredClone(D.findings).map((f) => ({
   ...f,
@@ -504,10 +508,12 @@ function mockFilterFindings(q: URLSearchParams): (typeof mockFindings)[number][]
   let list = mockFindings.filter((finding) => mockFindingMatchesQuery(finding, q.get("q")));
   const severity = q.get("severity");
   const status = q.get("status");
+  const reportState = q.get("report_state");
   const vulnclass = q.get("vulnclass");
   const taskID = q.get("task_id");
   if (severity) list = list.filter((finding) => finding.severity === severity);
   if (status) list = list.filter((finding) => finding.status === status);
+  if (reportState) list = list.filter((finding) => (finding.report_state ?? "none") === reportState);
   if (vulnclass) list = list.filter((finding) => finding.vulnclass === vulnclass);
   if (taskID === "__unassigned__") list = list.filter((finding) => !finding.task_id);
   else if (taskID) list = list.filter((finding) => finding.task_id === taskID);
@@ -2553,12 +2559,32 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
     return { content: JSON.stringify(mockFindings, null, 2), mime: "application/json", filename: "findings.json" };
   }
-  // Single finding: GET detail / PATCH status/severity/name/category (the demo mutates the in-memory object directly).
+  if (path === "/findings/bulk-status" && m === "POST") {
+    const rawIds = Array.isArray(b.ids) ? b.ids : [];
+    const nextStatus = typeof b.status === "string" && b.status ? (b.status as (typeof mockFindings)[number]["status"]) : undefined;
+    const nextReportState =
+      typeof b.report_state === "string" && b.report_state ? (b.report_state as ReportState) : undefined;
+    let updated = 0;
+    for (const rawId of rawIds) {
+      const strId = String(rawId);
+      const numId = Number(rawId);
+      const finding =
+        mockFindings.find((x) => x.id === strId) ??
+        (Number.isInteger(numId) && numId > 0 ? mockFindings[numId - 1] : undefined);
+      if (!finding) continue;
+      if (nextStatus) finding.status = nextStatus;
+      if (nextReportState) finding.report_state = nextReportState;
+      updated++;
+    }
+    return { updated };
+  }
+  // Single finding: GET detail / PATCH status/report_state/severity/name/category (the demo mutates the in-memory object directly).
   if (seg[0] === "exploration" && seg[1] === "findings" && seg.length === 3 && seg[2] !== "stats") {
     const f = mockFindings.find((x) => x.id === seg[2]);
     if (!f) return {};
     if (m === "PATCH") {
       if (typeof b.status === "string") f.status = b.status as typeof f.status;
+      if (typeof b.report_state === "string") f.report_state = b.report_state as ReportState;
       if (typeof b.severity === "string") f.severity = b.severity as typeof f.severity;
       if (typeof b.name === "string") f.name = b.name;
       if (typeof b.vulnclass === "string") f.vulnclass = b.vulnclass;
@@ -2693,11 +2719,155 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── traffic / audit / settings ──
   if (path === "/audit") return D.audit;
+  if (path === "/traffic/import/har" && m === "POST") {
+    const log = (b.log as { entries?: unknown[] } | undefined) ?? undefined;
+    const entries = Array.isArray(log?.entries) ? log.entries : null;
+    if (!entries) return { imported: 0, skipped: 0, failed: 1, errors: ["Invalid HAR 1.2 payload: missing log.entries"] };
+    let imported = 0;
+    let skipped = 0;
+    let failed = 0;
+    const errors: string[] = [];
+    for (const raw of entries) {
+      const entry = raw as {
+        startedDateTime?: string;
+        request?: { method?: string; url?: string };
+        response?: { status?: number; content?: { mimeType?: string; size?: number; text?: string } };
+      };
+      const rawUrl = entry?.request?.url?.trim();
+      if (!rawUrl) {
+        skipped++;
+        continue;
+      }
+      try {
+        const parsed = new URL(rawUrl);
+        const started = entry.startedDateTime?.trim();
+        const reqMethod = entry.request?.method?.trim();
+        const mimeType = entry.response?.content?.mimeType?.trim();
+        mockTrafficExchanges.unshift({
+          id: `har-${Date.now()}-${imported + 1}`,
+          ts: started ? started : new Date().toISOString(),
+          host: parsed.host,
+          method: (reqMethod ? reqMethod : "GET").toUpperCase(),
+          url: rawUrl,
+          status: Number(entry.response?.status) || 200,
+          content_type: mimeType ? mimeType : "application/octet-stream",
+          resp_len: Number(entry.response?.content?.size) || (entry.response?.content?.text?.length ?? 0),
+        });
+        imported++;
+      } catch {
+        failed++;
+        errors.push(`Invalid URL: ${rawUrl}`);
+      }
+    }
+    return { imported, skipped, failed, ...(errors.length > 0 ? { errors } : {}) };
+  }
+  if (path === "/traffic/export/har" && m === "GET") {
+    const idsParam = q.get("ids");
+    const idSet = idsParam ? new Set(idsParam.split(",").filter(Boolean)) : null;
+    const hostFilter = (q.get("host") ?? "").trim().toLowerCase();
+    const methodFilter = (q.get("method") ?? "").trim().toUpperCase();
+    const filtered = mockTrafficExchanges.filter((ex) => {
+      if (idSet && !idSet.has(ex.id)) return false;
+      if (hostFilter && !ex.host.toLowerCase().includes(hostFilter)) return false;
+      if (methodFilter && ex.method.toUpperCase() !== methodFilter) return false;
+      return true;
+    });
+    return {
+      log: {
+        version: "1.2",
+        creator: { name: "Sentry", version: "1.0" },
+        entries: filtered.map((ex) => ({
+          startedDateTime: ex.ts,
+          time: 42,
+          request: {
+            method: ex.method,
+            url: ex.url,
+            httpVersion: "HTTP/1.1",
+            headers: [{ name: "Host", value: ex.host }],
+            queryString: [],
+            headersSize: -1,
+            bodySize: 0,
+          },
+          response: {
+            status: ex.status,
+            statusText: "",
+            httpVersion: "HTTP/1.1",
+            headers: [{ name: "Content-Type", value: ex.content_type }],
+            content: { size: ex.resp_len, mimeType: ex.content_type, text: "" },
+            redirectURL: "",
+            headersSize: -1,
+            bodySize: ex.resp_len,
+          },
+          cache: {},
+          timings: { send: 1, wait: 40, receive: 1 },
+        })),
+      },
+    };
+  }
+  if (path === "/traffic/replay" && m === "POST") {
+    const method = String(b.method ?? "GET").toUpperCase();
+    const url = String(b.url ?? "https://api.acme.com/v1/orders?id=1002");
+    let host = "api.acme.com";
+    try {
+      host = new URL(url).host || host;
+    } catch {
+      // Keep default mock host.
+    }
+    const bodyText = JSON.stringify(
+      {
+        replayed: true,
+        method,
+        url,
+        echo_body_len: typeof b.body === "string" ? b.body.length : 0,
+      },
+      null,
+      2,
+    );
+    let exchangeId: string | undefined;
+    if (b.record !== false) {
+      exchangeId = `replay-${Date.now()}`;
+      mockTrafficExchanges.unshift({
+        id: exchangeId,
+        ts: new Date().toISOString(),
+        host,
+        method,
+        url,
+        status: 200,
+        content_type: "application/json",
+        resp_len: bodyText.length,
+      });
+    }
+    return {
+      status_code: 200,
+      status: "200 OK",
+      headers: {
+        "Content-Type": ["application/json"],
+        "X-Replay-Mode": ["mock"],
+      },
+      body: bodyText,
+      truncated: false,
+      duration_ms: 84,
+      final_url: url,
+      exchange_id: exchangeId,
+    };
+  }
   if (path === "/traffic" && m === "DELETE") return { deleted: 0 };
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
-  if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
-  if (path === "/traffic") return D.traffic;
+  if (path === "/traffic/hosts") {
+    const counts = new Map<string, number>();
+    for (const ex of mockTrafficExchanges) counts.set(ex.host, (counts.get(ex.host) ?? 0) + 1);
+    return { hosts: [...counts.entries()].map(([host, count]) => ({ host, count })) };
+  }
+  if (path === "/traffic") {
+    return {
+      ...D.traffic,
+      count: mockTrafficExchanges.length,
+      total: mockTrafficExchanges.length,
+      exchanges: mockTrafficExchanges,
+    };
+  }
   if (path === "/traffic/exchange") return D.trafficDetail;
+  if (path === "/settings/noise" && m === "GET") return D.mockNoiseSnapshot(D.settings.noise_profile ?? "off");
   if (path === "/settings" && m === "GET") return D.settings;
   if (path === "/settings" && m === "PUT") {
     const patch = { ...b };
@@ -2767,6 +2937,16 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (path === "/llm" && m === "GET") return D.llmConfig;
   if (path === "/llm" && m === "POST") return { ok: true };
+  if (path === "/llm/models" && m === "POST") {
+    const provider = String(b.provider ?? "");
+    const models =
+      provider === "ollama"
+        ? ["qwen2.5-coder:32b", "llama3.3:70b", "deepseek-r1:32b", "mistral-small:24b"]
+        : provider === "anthropic"
+          ? ["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5"]
+          : ["gpt-4.1", "gpt-4.1-mini", "o3", "o4-mini", "deepseek-v4-flash", "deepseek-r1"];
+    return { ok: true, models };
+  }
   if (path === "/llm/test")
     return { ok: true, latency_ms: 128, model: String(b.model ?? "claude-opus-4-8"), reply: "OK" };
   if (path === "/llm/profiles" && m === "GET") return { profiles: D.llmProfiles };
@@ -2913,9 +3093,86 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "visibility" && m === "GET") return { agents: [] };
 
   // ── intercept ──
-  if (path === "/intercept/rules" && m === "GET") return { rules: D.interceptRules };
-  if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "toggle")
-    return { ok: true, enabled: b.enabled ?? true };
+  if (path === "/intercept/rules" && m === "GET") return { rules: mockInterceptRules };
+  if (path === "/intercept/rules" && m === "POST") {
+    const now = new Date().toISOString();
+    const nextId = mockInterceptRules.reduce((max, r) => Math.max(max, r.id), 0) + 1;
+    const rule: InterceptRule = {
+      id: nextId,
+      name: String(b.name ?? "Rule"),
+      enabled: b.enabled !== false,
+      priority: Number(b.priority) || 0,
+      match_target: (b.match_target === "tool_name" ? "tool_name" : "tool_input") as InterceptRule["match_target"],
+      match_type: (b.match_type === "regex" || b.match_type === "argv" ? b.match_type : "string") as InterceptRule["match_type"],
+      pattern: String(b.pattern ?? ""),
+      action: (b.action === "allow" || b.action === "ask" ? b.action : "deny") as InterceptRule["action"],
+      message: String(b.message ?? ""),
+      timeout_enabled: Boolean(b.timeout_enabled),
+      timeout_seconds: Number(b.timeout_seconds) || 60,
+      timeout_action: b.timeout_action === "allow" ? "allow" : "deny",
+      created_at: now,
+      updated_at: now,
+    };
+    mockInterceptRules.unshift(rule);
+    return rule;
+  }
+  if (seg[0] === "intercept" && seg[1] === "rules" && seg.length === 3 && m === "PUT") {
+    const id = Number(seg[2]);
+    const idx = mockInterceptRules.findIndex((r) => r.id === id);
+    if (idx < 0) return {};
+    const updated: InterceptRule = {
+      ...mockInterceptRules[idx],
+      ...(b as Partial<InterceptRule>),
+      id,
+      updated_at: new Date().toISOString(),
+    };
+    mockInterceptRules[idx] = updated;
+    return updated;
+  }
+  if (seg[0] === "intercept" && seg[1] === "rules" && seg.length === 3 && m === "DELETE") {
+    const id = Number(seg[2]);
+    const idx = mockInterceptRules.findIndex((r) => r.id === id);
+    if (idx >= 0) mockInterceptRules.splice(idx, 1);
+    return { deleted: id };
+  }
+  if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "toggle") {
+    const id = Number(seg[2]);
+    const rule = mockInterceptRules.find((r) => r.id === id);
+    const enabled = Boolean(b.enabled ?? true);
+    if (rule) rule.enabled = enabled;
+    return { ok: true, enabled };
+  }
+  if (path === "/intercept/approvals/batch" && m === "POST") {
+    const ids = Array.isArray(b.ids) ? b.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];
+    const decision = b.decision;
+    if (decision !== "allow" && decision !== "deny") throw new Error("Invalid batch decision");
+    const nextStatus = decision === "allow" ? "allowed" : "denied";
+    const reason = typeof b.reason === "string" && b.reason.trim() ? b.reason.trim() : decision === "allow" ? "Batch allowed" : "Batch denied";
+    const now = new Date().toISOString();
+    let updated = 0;
+    let failed = 0;
+    const results: { id: number; ok: boolean; error?: string }[] = [];
+    for (const id of ids) {
+      const row = mockInterceptHistory.find((r) => r.id === id) ?? mockInterceptPending.find((r) => r.id === id);
+      if (!row || row.status !== "pending") {
+        failed++;
+        results.push({ id, ok: false, error: "not pending" });
+        continue;
+      }
+      row.status = nextStatus;
+      row.decided_at = now;
+      const detail = mockInterceptDetails[id];
+      if (detail) {
+        detail.effective_action = decision;
+        detail.decision_reason = reason;
+        detail.execution_status = decision === "allow" ? "unknown" : "not_executed";
+        detail.output = decision === "allow" ? "Demo mode did not run the tool." : "";
+      }
+      updated++;
+      results.push({ id, ok: true });
+    }
+    return { updated, succeeded: updated, failed, results };
+  }
   if (path === "/intercept/pending" && m === "GET")
     return { pending: mockInterceptHistory.filter((r) => r.status === "pending") };
   if (seg[0] === "intercept" && seg[1] === "pending" && seg[3] === "decide") {

@@ -10,6 +10,7 @@ import {
   RefreshCwIcon,
   RotateCcwIcon,
   SaveIcon,
+  SearchIcon,
   StarIcon,
   Trash2Icon,
   ZapIcon,
@@ -32,7 +33,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
-import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
+import type { LLMFormat, LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
@@ -56,12 +57,14 @@ const MAX_TOKENS_FIELDS: { value: string; label: string }[] = [
   { value: NONE, label: "max_tokens (default)" },
   { value: "max_completion_tokens", label: "max_completion_tokens" },
 ];
-// The other two formats each hardcode the field name, so the option is meaningless for them; the explanatory copy states this directly.
-const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
+const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
+
+const MAX_TOKENS_FIELD_HINTS: Record<LLMFormat, string> = {
   openai:
     "Request key for the output token limit. Most OpenAI-compatible gateways expect max_tokens; OpenAI o-series and GPT-5 models require max_completion_tokens.",
   anthropic: "Fixed to max_tokens for the Anthropic format.",
   "openai-responses": "Fixed to max_output_tokens for the Responses API.",
+  ollama: "Fixed to max_tokens for the Ollama OpenAI-compatible API.",
 };
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: "Do not send (default)" },
@@ -83,7 +86,7 @@ function cooldownText(secs: number) {
 // the pool's circuit-breaker records (none are produced while the pool is off, so "healthy" = no known failure).
 type Health = { label: string; cls: string; hint?: string };
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
-  if (!p.api_key_hint) {
+  if (!p.api_key_hint && p.format !== "ollama") {
     return {
       label: "No API key",
       cls: "border-muted-foreground/40 text-muted-foreground",
@@ -325,7 +328,7 @@ function ProfileSheet({
 }) {
   const isNew = !profile;
   const [name, setName] = React.useState("");
-  const [format, setFormat] = React.useState<"anthropic" | "openai" | "openai-responses">("anthropic");
+  const [format, setFormat] = React.useState<LLMFormat>("anthropic");
   const [model, setModel] = React.useState("");
   const [baseUrl, setBaseUrl] = React.useState("");
   const [proxy, setProxy] = React.useState("");
@@ -351,6 +354,7 @@ function ProfileSheet({
   const [testing, setTesting] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [models, setModels] = React.useState<string[]>([]);
+  const [modelSearch, setModelSearch] = React.useState("");
   const [loadingModels, setLoadingModels] = React.useState(false);
   const [modelsOpen, setModelsOpen] = React.useState(false);
 
@@ -358,10 +362,14 @@ function ProfileSheet({
   // Closing and reopening the drawer is a clean start with no leftover from the previous profile.
   React.useEffect(() => {
     if (!open) return;
+    const nextFormat: LLMFormat =
+      profile?.format === "openai" || profile?.format === "openai-responses" || profile?.format === "ollama"
+        ? profile.format
+        : "anthropic";
     setName(profile?.name ?? "");
-    setFormat(profile?.format === "openai" || profile?.format === "openai-responses" ? profile.format : "anthropic");
+    setFormat(nextFormat);
     setModel(profile?.model ?? "");
-    setBaseUrl(profile?.base_url ?? "");
+    setBaseUrl(profile?.base_url ?? (nextFormat === "ollama" ? OLLAMA_DEFAULT_BASE_URL : ""));
     setProxy(profile?.proxy ?? "");
     setRps(String(profile?.rate_per_second ?? 0));
     setRpm(String(profile?.rate_per_minute ?? 0));
@@ -389,17 +397,35 @@ function ProfileSheet({
     setApiKey("");
     setKeyHint(profile?.api_key_hint ?? "");
     setModels([]);
+    setModelSearch("");
     setModelsOpen(false);
   }, [open, profile]);
 
   const profileId = profile ? Number(profile.id) : undefined;
+  const effectiveBaseUrl = baseUrl.trim() || (format === "ollama" ? OLLAMA_DEFAULT_BASE_URL : "");
+
+  const filteredModels = React.useMemo(() => {
+    const needle = modelSearch.trim().toLowerCase();
+    if (!needle) return models;
+    return models.filter((m) => m.toLowerCase().includes(needle));
+  }, [models, modelSearch]);
+
+  function handleFormatChange(next: LLMFormat) {
+    setFormat(next);
+    if (next === "ollama" && baseUrl.trim() === "") {
+      setBaseUrl(OLLAMA_DEFAULT_BASE_URL);
+    } else if (next !== "ollama" && baseUrl.trim() === OLLAMA_DEFAULT_BASE_URL) {
+      setBaseUrl("");
+    }
+  }
 
   async function loadModels() {
     if (loadingModels) return;
     setLoadingModels(true);
     setModels([]);
+    setModelSearch("");
     try {
-      const r = await api.fetchLLMModels(format, baseUrl, apiKey, proxy, profileId);
+      const r = await api.fetchLLMModels(format, effectiveBaseUrl, apiKey, proxy, profileId);
       if (r.ok && r.models && r.models.length > 0) {
         setModels(r.models);
         setModelsOpen(true);
@@ -423,7 +449,7 @@ function ProfileSheet({
       const r = await api.testLLM(
         format,
         model,
-        baseUrl,
+        effectiveBaseUrl,
         apiKey,
         proxy,
         toStore(thinkingType),
@@ -458,7 +484,7 @@ function ProfileSheet({
         name: name.trim(),
         format,
         model: model.trim(),
-        base_url: baseUrl.trim(),
+        base_url: effectiveBaseUrl,
         proxy: proxy.trim(),
         api_key: apiKey,
         rate_per_second: Number(rps) || 0,
@@ -529,7 +555,7 @@ function ProfileSheet({
             </div>
             <div className="grid gap-2">
               <Label>Format</Label>
-              <Select value={format} onValueChange={(v) => setFormat(v as "anthropic" | "openai" | "openai-responses")}>
+              <Select value={format} onValueChange={(v) => handleFormatChange(v as LLMFormat)}>
                 <SelectTrigger>
                   <SelectValue placeholder="Select a format" />
                 </SelectTrigger>
@@ -537,6 +563,7 @@ function ProfileSheet({
                   <SelectItem value="anthropic">Anthropic</SelectItem>
                   <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
+                  <SelectItem value="ollama">Ollama (Local)</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -548,7 +575,7 @@ function ProfileSheet({
               <Input
                 id="p-model"
                 className="font-mono"
-                placeholder="claude-opus-4-8"
+                placeholder={format === "ollama" ? "qwen2.5-coder:32b" : "claude-opus-4-8"}
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
               />
@@ -569,20 +596,46 @@ function ProfileSheet({
                   </Button>
                 </PopoverTrigger>
                 {models.length > 0 && (
-                  <PopoverContent className="max-h-72 w-72 gap-0 overflow-y-auto overscroll-contain p-1" align="end">
-                    {models.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className="w-full shrink-0 rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
-                        onClick={() => {
-                          setModel(m);
-                          setModelsOpen(false);
-                        }}
-                      >
-                        {m}
-                      </button>
-                    ))}
+                  <PopoverContent className="w-80 gap-0 p-0" align="end">
+                    <div className="border-b p-2">
+                      <div className="relative">
+                        <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                        <Input
+                          value={modelSearch}
+                          onChange={(e) => setModelSearch(e.target.value)}
+                          placeholder={`Filter ${models.length} models…`}
+                          aria-label="Filter models"
+                          className="h-8 pl-8 font-mono text-xs"
+                        />
+                      </div>
+                      {modelSearch.trim() !== "" && (
+                        <p className="mt-1 px-0.5 text-[11px] text-muted-foreground tabular-nums">
+                          {filteredModels.length} / {models.length} matches
+                        </p>
+                      )}
+                    </div>
+                    <div className="max-h-64 overflow-y-auto overscroll-contain p-1">
+                      {filteredModels.length === 0 ? (
+                        <div className="px-2 py-4 text-center text-muted-foreground text-xs">No matching models</div>
+                      ) : (
+                        filteredModels.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            className={cn(
+                              "w-full shrink-0 truncate rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground",
+                              m === model && "bg-accent/60 font-medium",
+                            )}
+                            onClick={() => {
+                              setModel(m);
+                              setModelsOpen(false);
+                            }}
+                          >
+                            {m}
+                          </button>
+                        ))
+                      )}
+                    </div>
                   </PopoverContent>
                 )}
               </Popover>
@@ -590,11 +643,11 @@ function ProfileSheet({
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-base-url">Base URL (optional)</Label>
+            <Label htmlFor="p-base-url">{format === "ollama" ? "Base URL" : "Base URL (optional)"}</Label>
             <Input
               id="p-base-url"
               className="font-mono"
-              placeholder="https://api.openai.com/v1"
+              placeholder={format === "ollama" ? OLLAMA_DEFAULT_BASE_URL : "https://api.openai.com/v1"}
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
             />
@@ -631,14 +684,26 @@ function ProfileSheet({
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-api-key">API key</Label>
+            <Label htmlFor="p-api-key">{format === "ollama" ? "API key (optional)" : "API key"}</Label>
             <Input
               id="p-api-key"
               type="password"
-              placeholder={keyHint ? `Saved (${keyHint}); leave empty to keep` : "sk-…"}
+              autoComplete="new-password"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              placeholder={
+                keyHint
+                  ? `Saved (${keyHint}); leave empty to keep`
+                  : format === "ollama"
+                    ? "Optional for local Ollama"
+                    : "sk-…"
+              }
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
             />
+            {format === "ollama" && (
+              <p className="text-muted-foreground text-xs">No API key required for local Ollama</p>
+            )}
           </div>
 
           <div className="grid gap-4 sm:grid-cols-3">

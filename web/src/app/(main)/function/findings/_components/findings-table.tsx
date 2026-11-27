@@ -39,7 +39,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { fmtShortDateTime } from "@/lib/format";
 import { statusMeta } from "@/lib/status";
-import type { ActiveFindingRetest, Finding, FindingStatus, Severity } from "@/lib/types";
+import type { ActiveFindingRetest, Finding, FindingStatus, ReportState, Severity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
@@ -55,6 +55,8 @@ export const FINDING_STATUSES: FindingStatus[] = [
   "duplicate",
   "risk_accepted",
 ];
+
+export const REPORT_STATES: ReportState[] = ["none", "submitted", "accepted", "rejected", "duplicate"];
 
 export const UNASSIGNED_TASK = "__unassigned__";
 
@@ -253,22 +255,31 @@ export function FindingsTable({
                   )}
                 </TableCell>
                 <TableCell onClick={(e) => e.stopPropagation()}>
-                  {canManage && f.finding_id ? (
-                    <Select value={f.status} onValueChange={(v) => onStatusChange(f, v as FindingStatus)}>
-                      <SelectTrigger size="sm" className="h-7 w-full border-none px-1 shadow-none focus-visible:ring-0">
-                        <StatusBadge domain="finding" value={f.status} dot />
-                      </SelectTrigger>
-                      <SelectContent position="popper" align="end">
-                        {FINDING_STATUSES.map((st) => (
-                          <SelectItem key={st} value={st}>
-                            {statusMeta("finding", st).label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  ) : (
-                    <StatusBadge domain="finding" value={f.status} dot />
-                  )}
+                  <div className="flex flex-col items-start gap-1">
+                    {canManage && f.finding_id ? (
+                      <Select value={f.status} onValueChange={(v) => onStatusChange(f, v as FindingStatus)}>
+                        <SelectTrigger size="sm" className="h-7 w-full border-none px-1 shadow-none focus-visible:ring-0">
+                          <StatusBadge domain="finding" value={f.status} dot />
+                        </SelectTrigger>
+                        <SelectContent position="popper" align="end">
+                          {FINDING_STATUSES.map((st) => (
+                            <SelectItem key={st} value={st}>
+                              {statusMeta("finding", st).label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <StatusBadge domain="finding" value={f.status} dot />
+                    )}
+                    {f.report_state && f.report_state !== "none" && (
+                      <StatusBadge
+                        domain="report_state"
+                        value={f.report_state}
+                        className="px-1.5 py-0 text-[11px]"
+                      />
+                    )}
+                  </div>
                 </TableCell>
                 <TableCell>
                   {f.task_id ? (

@@ -10,6 +10,10 @@
 package llmpool
 
 import (
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -19,6 +23,51 @@ import (
 // profile that is merely rate-limited recovers quickly; one that keeps failing
 // stops being probed every round.
 var backoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute}
+
+// ParseRetryAfter parses an HTTP Retry-After header (delta-seconds or HTTP-date)
+// safely without int64/time.Duration overflow on huge second counts.
+// Values exceeding maxDelay are rejected as non-retryable (ok == false).
+// If maxDelay <= 0, the top rung of the default backoff ladder is used as the cap.
+func ParseRetryAfter(raw string, maxDelay time.Duration) (time.Duration, bool) {
+	return parseRetryAfterAt(raw, time.Now(), maxDelay)
+}
+
+func parseRetryAfterAt(raw string, now time.Time, maxDelay time.Duration) (time.Duration, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, false
+	}
+	if maxDelay <= 0 {
+		maxDelay = backoff[len(backoff)-1]
+	}
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if n < 0 {
+			return 0, false
+		}
+		maxSec := int64(maxDelay / time.Second)
+		if n > maxSec {
+			return 0, false
+		}
+		d := time.Duration(n) * time.Second
+		if d > maxDelay {
+			return 0, false
+		}
+		return d, true
+	} else if errors.Is(err, strconv.ErrRange) {
+		return 0, false
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			return 0, true
+		}
+		if d > maxDelay {
+			return 0, false
+		}
+		return d, true
+	}
+	return 0, false
+}
 
 // State is one profile's circuit-breaker state.
 type State struct {
@@ -82,6 +131,9 @@ func (r *Registry) coolFor(trips int) time.Duration {
 	if r.cooldown > 0 {
 		return r.cooldown
 	}
+	if trips <= 1 {
+		return backoff[0]
+	}
 	if trips-1 < len(backoff) {
 		return backoff[trips-1]
 	}
@@ -118,16 +170,14 @@ func (r *Registry) IsOpen(id int64) bool { return r.Get(id).Open() }
 // recovers is fully trusted again (and drops the persisted row).
 func (r *Registry) Pass(id int64) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	st := r.m[id]
 	if st == nil || (st.Fails == 0 && st.Trips == 0 && st.OpenUntil.IsZero()) {
-		r.mu.Unlock()
 		return // already clean — nothing to write
 	}
 	delete(r.m, id)
-	forget := r.forget
-	r.mu.Unlock()
-	if forget != nil {
-		forget(id)
+	if r.forget != nil {
+		r.forget(id)
 	}
 }
 
@@ -137,6 +187,7 @@ func (r *Registry) Pass(id int64) {
 // true when this call is what opened the breaker, so the caller can log it once.
 func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	st := r.m[id]
 	if st == nil {
 		st = &State{}
@@ -152,11 +203,8 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
 		tripped = true
 	}
-	snap := *st
-	persist := r.persist
-	r.mu.Unlock()
-	if persist != nil {
-		persist(id, snap)
+	if r.persist != nil {
+		r.persist(id, *st)
 	}
 	return tripped
 }
@@ -164,11 +212,10 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 // Reset clears one profile's state — the UI's "resume now" action.
 func (r *Registry) Reset(id int64) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	delete(r.m, id)
-	forget := r.forget
-	r.mu.Unlock()
-	if forget != nil {
-		forget(id)
+	if r.forget != nil {
+		r.forget(id)
 	}
 }
 

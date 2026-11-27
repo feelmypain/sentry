@@ -33,11 +33,11 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
 
 FROM python:3.12-slim-bookworm AS runtime
 # Common tools: ripgrep / curl / vim, plus recon staples (add/remove as needed).
-# Install Node 20.x from NodeSource: Debian bookworm ships Node 18, while Playwright requires >=20.
+# Install Node 22.x from NodeSource: Debian bookworm ships Node 18, while Playwright requires >=20.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 # Preinstall Playwright MCP and CLI globally plus Chromium dependencies so browser

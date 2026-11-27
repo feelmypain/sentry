@@ -98,6 +98,11 @@ function statusTone(code: number) {
   return "text-muted-foreground";
 }
 
+function isSafeHttpUrl(url?: string): boolean {
+  if (!url) return false;
+  return /^https?:\/\//i.test(url.trim());
+}
+
 const PAGE_SIZES = [25, 50, 100, 200];
 
 const TABS: { key: string; label: string; icon: LucideIcon }[] = [
@@ -660,15 +665,17 @@ export default function AssetsPage() {
               const svc = a.service_name || (isHttp ? "http" : "") || a.service_type || "";
               let domainCell: React.ReactNode = "—";
               if (isHttp && a.url) {
-                domainCell = (
+                domainCell = isSafeHttpUrl(a.url) ? (
                   <a
-                    href={a.url}
+                    href={a.url.trim()}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="text-blue-600 hover:underline dark:text-blue-400"
                   >
                     {a.domain || a.url}
                   </a>
+                ) : (
+                  <span>{a.domain || a.url}</span>
                 );
               } else if (a.domain) {
                 domainCell = a.domain;

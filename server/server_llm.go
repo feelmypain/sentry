@@ -55,7 +55,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	s.applyProfileRetry(&cfg, p)
-	if cfg.APIKey == "" {
+	if cfg.NeedsAPIKey() && cfg.APIKey == "" {
 		return cfg, false
 	}
 	s.cfgMu.Lock()
@@ -152,11 +152,13 @@ func maxTokensResolver(cfg agent.Config) func() int {
 // the running engine as the GLOBAL active pair. Safe to call at runtime (UI configures LLM).
 func (s *Server) applyLLM(cfg agent.Config) error {
 	var prov llm.Provider
+	var activeProfileID int64
 	// A persisted active profile must use the same cached provider as task chains
 	// and Agent bindings, otherwise each path owns a separate rate limiter.
 	if active, _ := s.m.pg.ActiveProfile(); active != nil {
 		if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg == cfg {
 			prov, _, _ = s.providerForProfile(active.ID)
+			activeProfileID = active.ID
 		}
 	}
 	if prov == nil {
@@ -174,6 +176,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	}
 	s.cfgMu.Lock()
 	s.llmDirect = prov
+	s.llmHealthProfileID = activeProfileID
 	s.cfgMu.Unlock()
 	// LLM failover (off by default): wrap the active config in a failover chain that switches to the next one when the current config is unavailable.
 	// Only affects the "use global active config" path — agent bindings / task pins go through providerForProfile
@@ -233,7 +236,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	s.applyProfileRetry(&cfg, p)
-	if cfg.APIKey == "" {
+	if cfg.NeedsAPIKey() && cfg.APIKey == "" {
 		return cfg, false
 	}
 	return cfg, true
@@ -445,12 +448,14 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg.ContextWindowK = k
 	}
-	if cfg.APIKey == "" {
+	if cfg.NeedsAPIKey() && cfg.APIKey == "" {
 		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey // keep existing key if not re-entered
+		if sameLLMEndpoint(req.Provider, req.BaseURL, s.llmCfg.Provider(), s.llmCfg.BaseURL) {
+			cfg.APIKey = s.llmCfg.APIKey // keep existing key only when endpoint matches
+		}
 		s.cfgMu.Unlock()
 	}
-	if cfg.APIKey == "" {
+	if cfg.NeedsAPIKey() && cfg.APIKey == "" {
 		writeErr(w, 400, "api_key required")
 		return
 	}
@@ -494,6 +499,36 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	var stored *db.LLMProfile
+	if req.ProfileID != nil && s.m != nil && s.m.pg != nil {
+		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+			stored = p
+		}
+	}
+	if stored != nil {
+		if strings.TrimSpace(req.Provider) == "" {
+			req.Provider = stored.Format
+		}
+		if strings.TrimSpace(req.Model) == "" {
+			req.Model = stored.Model
+		}
+		if strings.TrimSpace(req.BaseURL) == "" {
+			req.BaseURL = stored.BaseURL
+		}
+		if strings.TrimSpace(req.Proxy) == "" {
+			req.Proxy = stored.Proxy
+		}
+		if req.Streaming == nil {
+			st := stored.Streaming
+			req.Streaming = &st
+		}
+		if strings.TrimSpace(req.ThinkingType) == "" {
+			req.ThinkingType = stored.ThinkingType
+		}
+		if strings.TrimSpace(req.ReasoningEffort) == "" {
+			req.ReasoningEffort = stored.ReasoningEffort
+		}
+	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
@@ -508,27 +543,38 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// see TestConnection). Endpoints like opencode zen that require x-opencode-session return 400 without it,
 	// so it must be sent on the test path too, otherwise "chat works, test 400s".
 	cfg.SessionHeaderKey = req.SessionHeaderKey
-	// API key resolution priority: form input > key stored on the specified profile > global config key.
-	// Saved profile keys are never sent back to the browser, so the form is empty when testing a saved config and we fetch it from the DB.
-	// Same for the session header name: fall back to the saved profile's value when the form omits it.
-	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "") {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if cfg.APIKey == "" {
-				cfg.APIKey = p.APIKey
-			}
-			if cfg.SessionHeaderKey == "" {
-				cfg.SessionHeaderKey = p.SessionHeaderKey
+	if stored != nil && cfg.SessionHeaderKey == "" {
+		cfg.SessionHeaderKey = stored.SessionHeaderKey
+	}
+	// Keyless formats (Ollama) skip API key resolution entirely.
+	// For keyed formats, isolate saved keys: only reuse a stored key when provider
+	// AND normalized base_url match what that key was saved for.
+	if cfg.NeedsAPIKey() {
+		withheld := false
+		if cfg.APIKey == "" && stored != nil {
+			if sameLLMEndpoint(req.Provider, req.BaseURL, stored.Format, stored.BaseURL) {
+				cfg.APIKey = stored.APIKey
+			} else if stored.APIKey != "" {
+				withheld = true
 			}
 		}
-	}
-	if cfg.APIKey == "" {
-		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey
-		s.cfgMu.Unlock()
-	}
-	if cfg.APIKey == "" {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "no API key provided"})
-		return
+		if cfg.APIKey == "" && req.ProfileID == nil {
+			s.cfgMu.Lock()
+			if sameLLMEndpoint(req.Provider, req.BaseURL, s.llmCfg.Provider(), s.llmCfg.BaseURL) {
+				cfg.APIKey = s.llmCfg.APIKey
+			} else if s.llmCfg.APIKey != "" {
+				withheld = true
+			}
+			s.cfgMu.Unlock()
+		}
+		if cfg.APIKey == "" {
+			msg := "no API key provided"
+			if withheld {
+				msg = "no API key provided: the saved key is only sent to the endpoint it was saved for; enter the key to test a different base URL or provider"
+			}
+			writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
+			return
+		}
 	}
 	// Retry params are NOT applied to the connection test: the test has a 30s hard timeout, and stacking configured retry counts/long intervals
 	// on top would just make a working endpoint fail as a "timeout". The test checks "is this endpoint reachable"; retry cadence

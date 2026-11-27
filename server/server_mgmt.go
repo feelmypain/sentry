@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/feelmypain/sentry/agent"
@@ -28,13 +30,82 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 	return n, err == nil
 }
 
-const maxDecodeBodyBytes = 8 << 20
+// decodeMaxBytes is the default JSON body cap (32 MiB). Multipart uploads are
+// excluded here so upload endpoints enforce their own explicit size limits.
+const decodeMaxBytes = 32 << 20
+
+// limitedBody records a MaxBytesError so bodyLimitWriter rewrites a handler's
+// 400 response to 413 Request Entity Too Large.
+type limitedBody struct {
+	io.ReadCloser
+	tooLarge bool
+}
+
+func (b *limitedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		b.tooLarge = true
+	}
+	return n, err
+}
+
+type bodyLimitWriter struct {
+	http.ResponseWriter
+	tooLarge func() bool
+}
+
+func (b *bodyLimitWriter) WriteHeader(code int) {
+	if code == http.StatusBadRequest && b.tooLarge != nil && b.tooLarge() {
+		code = http.StatusRequestEntityTooLarge
+	}
+	b.ResponseWriter.WriteHeader(code)
+}
+
+func (b *bodyLimitWriter) Flush() {
+	if f, ok := b.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (b *bodyLimitWriter) Unwrap() http.ResponseWriter { return b.ResponseWriter }
+
+// limitRequestBody caps non-multipart bodies at decodeMaxBytes (32 MiB).
+func limitRequestBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil || r.Body == http.NoBody || isMultipart(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		body := &limitedBody{ReadCloser: http.MaxBytesReader(w, r.Body, decodeMaxBytes)}
+		r.Body = body
+		next.ServeHTTP(&bodyLimitWriter{ResponseWriter: w, tooLarge: func() bool { return body.tooLarge }}, r)
+	})
+}
+
+func isMultipart(r *http.Request) bool {
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(media, "multipart/")
+}
 
 func decode(r *http.Request, v any) error {
 	if r.Body == nil {
 		return io.EOF
 	}
-	return json.NewDecoder(io.LimitReader(r.Body, maxDecodeBodyBytes)).Decode(v)
+	if _, already := r.Body.(*limitedBody); !already {
+		r.Body = &limitedBody{ReadCloser: http.MaxBytesReader(nil, r.Body, decodeMaxBytes)}
+	}
+	err := json.NewDecoder(r.Body).Decode(v)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		if lb, ok := r.Body.(*limitedBody); ok {
+			lb.tooLarge = true
+		}
+	}
+	return err
 }
 
 // ---------- tasks (delete) ----------

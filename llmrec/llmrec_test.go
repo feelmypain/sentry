@@ -2,6 +2,7 @@ package llmrec
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"os"
 	"testing"
@@ -82,6 +83,125 @@ func (meteredStreamProvider) Stream(context.Context, llm.CompletionRequest) iter
 	}
 }
 
+type refusalStreamProvider struct{ completeProvider }
+
+func (refusalStreamProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if !yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 41}}, nil) {
+			return
+		}
+		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "refusal", Usage: llm.Usage{OutputTokens: 2}}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+type failingProvider struct{}
+
+func (failingProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		yield(llm.StreamEvent{}, errors.New("upstream error"))
+	}
+}
+
+func (failingProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "", llm.Usage{}, errors.New("upstream error")
+}
+
+func TestWithStopSinkReceivesStopReason(t *testing.T) {
+	var got []string
+	ctx := WithStopSink(context.Background(), func(stopReason string) {
+		got = append(got, stopReason)
+	})
+
+	recorder := Wrap(refusalStreamProvider{}, nil, "model", "profile", "", "", func() bool { return false })
+	for _, err := range recorder.Stream(ctx, llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, _, err := recorder.Complete(ctx, llm.CompletionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "refusal" || got[1] != "stop" {
+		t.Fatalf("stop sink saw %q, want [refusal stop]", got)
+	}
+
+	// Errors must not invoke the stop sink.
+	errRec := Wrap(failingProvider{}, nil, "model", "profile", "", "", func() bool { return false })
+	for range errRec.Stream(ctx, llm.CompletionRequest{}) {
+	}
+	_, _, _, _ = errRec.Complete(ctx, llm.CompletionRequest{})
+	if len(got) != 2 {
+		t.Fatalf("stop sink invoked on failed calls: %q", got)
+	}
+
+	// Missing sink is a safe no-op.
+	for _, err := range recorder.Stream(context.Background(), llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestEarlyStreamConsumerExitMarksUsageError(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		breakOn    llm.StreamEventType
+		cancelCtx  bool
+		wantStatus string
+		wantSink   bool
+	}{
+		{name: "full completion", wantStatus: "ok", wantSink: true},
+		{name: "abandon before message_stop with live ctx", breakOn: llm.SEMessageDelta, cancelCtx: false, wantStatus: "error", wantSink: false},
+		{name: "cancel before message_stop", breakOn: llm.SEMessageDelta, cancelCtx: true, wantStatus: "error", wantSink: false},
+		{name: "break on message_stop with live ctx", breakOn: llm.SEMessageStop, cancelCtx: false, wantStatus: "ok", wantSink: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var statuses []string
+			var usages []llm.Usage
+			var stops []string
+
+			ctx, cancel := context.WithCancel(WithStopSink(context.Background(), func(s string) {
+				stops = append(stops, s)
+			}))
+			defer cancel()
+
+			recorder := Wrap(refusalStreamProvider{}, nil, "fixture", "prof", "", "", func() bool { return false })
+			recorder.onUsage = func(status string, usage llm.Usage) {
+				statuses = append(statuses, status)
+				usages = append(usages, usage)
+			}
+
+			for ev, err := range recorder.Stream(ctx, llm.CompletionRequest{}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.breakOn != "" && ev.Type == tc.breakOn {
+					if tc.cancelCtx {
+						cancel()
+					}
+					break
+				}
+			}
+
+			if len(statuses) != 1 || statuses[0] != tc.wantStatus {
+				t.Fatalf("recorded statuses=%q, want [%q]", statuses, tc.wantStatus)
+			}
+			if usages[0].InputTokens != 41 || usages[0].OutputTokens != 2 {
+				t.Fatalf("recorded usage=%+v, want 41/2", usages[0])
+			}
+			if tc.wantSink && (len(stops) != 1 || stops[0] != "refusal") {
+				t.Fatalf("stop sink=%q, want [refusal]", stops)
+			}
+			if !tc.wantSink && len(stops) != 0 {
+				t.Fatalf("stop sink unexpectedly fired on incomplete stream: %q", stops)
+			}
+		})
+	}
+}
+
 func TestSideUsageRecordedOnceOnConsumerCancellation(t *testing.T) {
 	dsn := os.Getenv("SENTRY_PG_DSN")
 	if dsn == "" {
@@ -92,7 +212,7 @@ func TestSideUsageRecordedOnceOnConsumerCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pg.Close()
-	for _, early := range []bool{false, true} {
+	for _, mode := range []string{"full", "cancel", "abandon"} {
 		profile := "btw-metering-" + uuid.NewString()
 		ctx, cancel := context.WithCancel(transcript.WithSessionID(t.Context(), "exp0-btw-test"))
 		recorder := Wrap(meteredStreamProvider{}, pg, "fixture", profile, "", "", func() bool { return false })
@@ -100,8 +220,10 @@ func TestSideUsageRecordedOnceOnConsumerCancellation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if early && event.Type == llm.SEMessageDelta {
-				cancel()
+			if mode != "full" && event.Type == llm.SEMessageDelta {
+				if mode == "cancel" {
+					cancel()
+				}
 				break // Consumer exits before the provider can return a cancellation event.
 			}
 		}
@@ -115,11 +237,11 @@ FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &w
 			t.Fatal(err)
 		}
 		wantStatus := "ok"
-		if early {
+		if mode != "full" {
 			wantStatus = "error"
 		}
 		if count != 1 || input != 23 || output != 5 || worker != "btw" || status != wantStatus {
-			t.Fatalf("early=%v: count=%d usage=%d/%d worker=%q status=%q", early, count, input, output, worker, status)
+			t.Fatalf("mode=%s: count=%d usage=%d/%d worker=%q status=%q", mode, count, input, output, worker, status)
 		}
 	}
 }

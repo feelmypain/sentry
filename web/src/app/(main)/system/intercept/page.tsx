@@ -22,6 +22,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type {
   InterceptAction,
+  InterceptMatchType,
   InterceptRule,
   JudgeConfig,
   JudgeDayUsage,
@@ -119,7 +120,7 @@ type RuleForm = {
   enabled: boolean;
   priority: number;
   match_target: "tool_name" | "tool_input";
-  match_type: "string" | "regex";
+  match_type: InterceptMatchType;
   pattern: string;
   action: InterceptAction;
   message: string;
@@ -722,7 +723,11 @@ export default function InterceptPage() {
                         </TableCell>
                         <TableCell>
                           <span className="text-muted-foreground text-xs">
-                            {rule.match_type === "regex" ? "Regex" : "String"}
+                            {rule.match_type === "regex"
+                              ? "Regex"
+                              : rule.match_type === "argv"
+                                ? "Argv prefix"
+                                : "String"}
                           </span>
                         </TableCell>
                         <TableCell className="max-w-[220px]">
@@ -810,24 +815,45 @@ export default function InterceptPage() {
             </Field>
 
             <Field label="Match type">
-              <Select value={form.match_type} onValueChange={(v) => set({ match_type: v as RuleForm["match_type"] })}>
+              <Select
+                value={form.match_type}
+                onValueChange={(v) => {
+                  const next = v as InterceptMatchType;
+                  set({
+                    match_type: next,
+                    ...(next === "argv" ? { match_target: "tool_input" } : {}),
+                  });
+                }}
+              >
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="string">Contains string</SelectItem>
                   <SelectItem value="regex">Regular expression</SelectItem>
+                  <SelectItem value="argv">Command prefix (argv)</SelectItem>
                 </SelectContent>
               </Select>
             </Field>
 
             <Field label="Pattern">
               <Input
-                placeholder={form.match_type === "regex" ? "^Bash$" : "rm -rf"}
+                placeholder={
+                  form.match_type === "argv"
+                    ? "e.g. nmap or curl (prefix without flags)"
+                    : form.match_type === "regex"
+                      ? "^Bash$"
+                      : "rm -rf"
+                }
                 value={form.pattern}
                 onChange={(e) => set({ pattern: e.target.value })}
                 className={regexErr ? "border-destructive focus-visible:ring-destructive" : ""}
               />
+              {form.match_type === "argv" && (
+                <p className="mt-1 text-muted-foreground text-xs">
+                  Matches the parsed shell command prefix tokens for Bash calls.
+                </p>
+              )}
               {regexErr && <p className="mt-1 text-destructive text-xs">{regexErr}</p>}
               {regexWarn && (
                 <p className="mt-1 text-amber-600 text-xs">

@@ -362,7 +362,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,
-    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses')),
+    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama')),
     base_url         TEXT,
     proxy            TEXT,
     model            TEXT NOT NULL,
@@ -419,11 +419,24 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS priority     INTEGER NOT NULL 
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS pool_exclude BOOLEAN NOT NULL DEFAULT false;
 -- Streaming switch; backfill for old databases. Default true = keep existing streaming behavior, old profiles upgrade transparently.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS streaming    BOOLEAN NOT NULL DEFAULT true;
--- Relax the format constraint to accommodate openai-responses (OpenAI Responses API); backfill for old databases.
--- Runs on every startup, idempotent: drop the old CHECK first, then create the new CHECK with the three values.
+-- Relax the format constraint to accommodate openai-responses (OpenAI Responses API) and
+-- ollama (local keyless Ollama server); backfill for old databases regardless of constraint name.
+DO $$
+DECLARE cname text;
+BEGIN
+    FOR cname IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'llm_profiles'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%format%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%ollama%'
+    LOOP
+        EXECUTE 'ALTER TABLE llm_profiles DROP CONSTRAINT ' || quote_ident(cname);
+    END LOOP;
+END $$;
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_format_check
-    CHECK (format IN ('openai','anthropic','openai-responses'));
+    CHECK (format IN ('openai','anthropic','openai-responses','ollama'));
 
 -- Output limit and its field name; backfill for old databases. Default 0 / '' = don't send a limit, keep the max_tokens field name,
 -- old profiles behave exactly as before.
@@ -1048,7 +1061,7 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
     enabled         BOOLEAN NOT NULL DEFAULT true,
     priority        INTEGER NOT NULL DEFAULT 0,
     match_target    TEXT NOT NULL CHECK (match_target IN ('tool_name', 'tool_input')),
-    match_type      TEXT NOT NULL CHECK (match_type IN ('string', 'regex')),
+    match_type      TEXT NOT NULL CHECK (match_type IN ('string', 'regex', 'argv')),
     pattern         TEXT NOT NULL,
     action          TEXT NOT NULL CHECK (action IN ('allow', 'deny', 'ask')),
     message         TEXT NOT NULL DEFAULT '',
@@ -1058,6 +1071,22 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+DO $$
+DECLARE cname text;
+BEGIN
+    FOR cname IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'intercept_rules'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%match_type%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%argv%'
+    LOOP
+        EXECUTE 'ALTER TABLE intercept_rules DROP CONSTRAINT ' || quote_ident(cname);
+    END LOOP;
+END $$;
+ALTER TABLE intercept_rules DROP CONSTRAINT IF EXISTS intercept_rules_match_type_check;
+ALTER TABLE intercept_rules ADD CONSTRAINT intercept_rules_match_type_check
+    CHECK (match_type IN ('string', 'regex', 'argv'));
 DROP TRIGGER IF EXISTS trg_intercept_rules_upd ON intercept_rules;
 CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1107,6 +1136,8 @@ CREATE TABLE IF NOT EXISTS findings (
     -- false_positive / ignored / duplicate / risk_accepted.
     -- Values carry no CHECK: old databases backfill the column via the ALTER below, and a CHECK can't backfill; validation is unified on the server-side allowlist.
     status      TEXT NOT NULL DEFAULT 'pending',
+    -- Reporting stage (none / submitted / accepted / rejected / duplicate), tracked separately from triage status.
+    report_state TEXT NOT NULL DEFAULT 'none',
     -- Detailed finding report (Markdown); defaults to empty, read/displayed only on the detail page, kept out of the list endpoint to avoid payload bloat.
     report               TEXT NOT NULL DEFAULT '',
     cvss_vector          TEXT NOT NULL DEFAULT '',
@@ -1122,6 +1153,7 @@ CREATE TABLE IF NOT EXISTS findings (
     created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_state TEXT NOT NULL DEFAULT 'none';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS name   TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_vector          TEXT NOT NULL DEFAULT '';
@@ -1137,6 +1169,7 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS poc_script           TEXT NOT NULL
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_findings_report_state ON findings(report_state, created_at DESC);
 -- The "by asset" view reverse-looks-up findings via asset_ids @> '[<id>]'; without this GIN index it's a full table scan.
 CREATE INDEX IF NOT EXISTS idx_findings_asset_ids ON findings USING GIN(asset_ids jsonb_path_ops);
 

@@ -2,17 +2,21 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/feelmypain/sentry/agent"
 	"github.com/feelmypain/sentry/db"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -243,12 +247,13 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgListModels fetches available models from the provider's API endpoint.
-// Supports OpenAI-format (GET /models) and Anthropic-format (GET /v1/models); for
+// Supports OpenAI-format (GET /models), Anthropic-format (GET /v1/models), and
+// Ollama (keyless OpenAI-compatible GET /v1/models on the local server); for
 // Anthropic-compatible third parties (e.g. DeepSeek) whose model list lives only on
 // the OpenAI path, it falls back to the OpenAI endpoint at the stripped root.
 func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider  string `json:"provider"` // "openai" | "anthropic"
+		Provider  string `json:"provider"` // "openai" | "openai-responses" | "anthropic" | "ollama"
 		BaseURL   string `json:"base_url"`
 		APIKey    string `json:"api_key"`
 		Proxy     string `json:"proxy"`
@@ -258,25 +263,32 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Resolve API key: form input > profile stored key.
+	// Resolve API key: form input > profile stored key (only when provider & base_url match).
 	apiKey := strings.TrimSpace(req.APIKey)
-	if apiKey == "" && req.ProfileID != nil {
+	withheld := false
+	if apiKey == "" && req.ProfileID != nil && s.m != nil && s.m.pg != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			apiKey = p.APIKey
+			if sameLLMEndpoint(req.Provider, req.BaseURL, p.Format, p.BaseURL) {
+				apiKey = p.APIKey
+			} else if p.APIKey != "" {
+				withheld = true
+			}
 		}
 	}
-	if apiKey == "" {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "no API key provided"})
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	if apiKey == "" && provider != agent.FormatOllama {
+		msg := "no API key provided"
+		if withheld {
+			msg = "no API key provided: the saved key is only sent to the endpoint it was saved for; enter the key to list models from a different base URL or provider"
+		}
+		writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 		return
 	}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	provider := strings.TrimSpace(req.Provider)
+	rawBaseURL := strings.TrimSpace(req.BaseURL)
+	baseURL := strings.TrimRight(rawBaseURL, "/")
+	defaultOllama := provider == agent.FormatOllama && (rawBaseURL == "" || agent.NormalizeOllamaBaseURL(rawBaseURL) == agent.DefaultOllamaBaseURL)
 
-	// Candidate endpoints to try in order. Some Anthropic-compatible providers
-	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
-	// the model list only on their OpenAI-format path — so for anthropic we fall
-	// back to the OpenAI endpoint at the stripped root.
 	type candidate struct {
 		url string
 		hdr http.Header
@@ -296,21 +308,24 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var candidates []candidate
 	switch provider {
 	case "openai", "openai-responses":
-		// Responses API shares the OpenAI model list at /v1/models; tolerate a full
-		// endpoint URL of either format.
 		if baseURL == "" {
 			baseURL = "https://api.openai.com/v1"
 		}
 		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
 		candidates = append(candidates, candidate{b + "/models", bearerHdr()})
+	case agent.FormatOllama:
+		b := agent.NormalizeOllamaBaseURL(rawBaseURL)
+		hdr := http.Header{}
+		if apiKey != "" {
+			hdr.Set("Authorization", "Bearer "+apiKey)
+		}
+		candidates = append(candidates, candidate{strings.TrimRight(b, "/") + "/models", hdr})
 	default: // anthropic
 		if baseURL == "" {
 			baseURL = "https://api.anthropic.com"
 		}
 		b := strings.TrimRight(strings.TrimSuffix(baseURL, "/v1/messages"), "/")
 		candidates = append(candidates, candidate{b + "/v1/models", anthropicHdr()})
-		// Fallback for Anthropic-compatible third parties whose model list lives on
-		// the OpenAI path: strip a trailing /anthropic and try the OpenAI endpoint.
 		if root := strings.TrimRight(strings.TrimSuffix(b, "/anthropic"), "/"); root != b {
 			candidates = append(candidates,
 				candidate{root + "/models", bearerHdr()},
@@ -319,19 +334,92 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
-	transport := &http.Transport{}
+	// SSRF guard: validate proxy and every candidate URL pre-request and at dial time.
+	guard := newModelURLGuard(s)
+	var proxyURL *url.URL
 	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
+		var err error
+		proxyURL, err = guard.validateURL(r.Context(), p, "proxy")
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
 		}
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	if defaultOllama {
+		if du, err := url.Parse(agent.DefaultOllamaBaseURL); err == nil {
+			if addr, err := netip.ParseAddr(du.Hostname()); err == nil {
+				if port, ok := urlEffectivePort(du); ok {
+					guard.allowDialAddr(addr, port)
+				}
+			}
+		}
+	} else {
+		for _, c := range candidates {
+			if _, err := guard.validateURL(r.Context(), c.url, "endpoint"); err != nil {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		}
+	}
 
-	// Try each candidate; return the first that yields a non-empty model list.
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.Proxy = nil
+	if proxyURL != nil {
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
+	if s.modelRootCAs != nil {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		} else {
+			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+		}
+		transport.TLSClientConfig.RootCAs = s.modelRootCAs
+	}
+	dialCtx := (&net.Dialer{Timeout: 10 * time.Second, Control: guard.blockDial}).DialContext
+	if s.modelDialContext != nil {
+		dialCtx = s.modelDialContext
+	}
+	transport.DialContext = dialCtx
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxModelRedirects {
+				return &modelURLRefusalError{msg: "too many redirects"}
+			}
+			if len(via) > 0 {
+				prev := via[len(via)-1].URL
+				prevScheme := strings.ToLower(prev.Scheme)
+				nextScheme := strings.ToLower(req.URL.Scheme)
+				if nextScheme != prevScheme {
+					if !(prevScheme == "http" && nextScheme == "https" && sameRedirectHost(prev, req.URL)) {
+						return &modelURLRefusalError{msg: "redirect scheme change is not allowed"}
+					}
+				}
+			}
+			if _, err := guard.validateURL(req.Context(), req.URL.String(), "redirect"); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
+
 	var lastErr string
 	emptyOK := false
-	for _, c := range candidates {
+	for i, c := range candidates {
+		if i > 0 && !defaultOllama {
+			if _, err := guard.validateURL(r.Context(), c.url, "endpoint"); err != nil {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		}
 		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, c.url, nil)
 		if err != nil {
 			lastErr = "failed to build request: " + err.Error()
@@ -340,16 +428,21 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		httpReq.Header = c.hdr
 		resp, err := client.Do(httpReq)
 		if err != nil {
+			var refusal *modelURLRefusalError
+			if errors.As(err, &refusal) {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": refusal.Error()})
+				return
+			}
 			lastErr = "request failed: " + err.Error()
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
+			// Status only: never echo raw upstream response bodies back to the caller.
+			lastErr = fmt.Sprintf("API returned %d %s (response body omitted)", resp.StatusCode, http.StatusText(resp.StatusCode))
 			continue
 		}
-		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
 		var parsed struct {
 			Data []struct {
 				ID string `json:"id"`
@@ -369,7 +462,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{"ok": true, "models": models})
 			return
 		}
-		emptyOK = true // 200 but no model ids — keep trying other candidates
+		emptyOK = true
 	}
 	if emptyOK {
 		writeJSON(w, 200, map[string]any{"ok": true, "models": []string{}})

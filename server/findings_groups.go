@@ -35,9 +35,10 @@ func (s *Server) findingFilter(r *http.Request) db.FindingFilter {
 
 func findingFilterFromQuery(q url.Values) db.FindingFilter {
 	return db.FindingFilter{
-		Severity:  normFilter(q.Get("severity")),
-		Status:    normFilter(q.Get("status")),
-		VulnClass: normFilter(q.Get("vulnclass")),
+		Severity:    normFilter(q.Get("severity")),
+		Status:      normFilter(q.Get("status")),
+		ReportState: normFilter(q.Get("report_state")),
+		VulnClass:   normFilter(q.Get("vulnclass")),
 		// task_id (separate from the task param, which switches to the "by task node" branch): filters the global table by task.
 		TaskID:     normFilter(q.Get("task_id")),
 		Query:      q.Get("q"),

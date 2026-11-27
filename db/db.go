@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/feelmypain/sentry/config"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
 )
@@ -124,11 +125,19 @@ func ensureDatabase(dsn string) error {
 	var exists bool
 	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
 	if !exists {
-		if _, err := admin.Exec(`CREATE DATABASE "` + dbName + `"`); err != nil {
+		if _, err := admin.Exec(createDatabaseSQL(dbName)); err != nil {
 			return fmt.Errorf("create database %q: %w", dbName, err)
 		}
 	}
 	return nil
+}
+
+// createDatabaseSQL builds the CREATE DATABASE statement for a DSN-supplied
+// database name. pgx.Identifier quotes it and doubles any embedded quote, so
+// the name cannot close the identifier, and valid PostgreSQL names (hyphens,
+// dots, non-ASCII) continue to work.
+func createDatabaseSQL(name string) string {
+	return "CREATE DATABASE " + pgx.Identifier{name}.Sanitize()
 }
 
 // Open connects, applies the schema (idempotent), and seeds builtin rows.
@@ -263,12 +272,18 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	// the recording proxy + CA at runtime (server.Manager.syncBrowserMCPProxy).
 	// Insert only if absent so we never clobber user edits (args/env/enabled/
 	// visibility) on restart.
+	// Launch the installed playwright-mcp binary directly rather than `npx @playwright/mcp`
+	// so startup does not query the npm registry, and pass `--browser chromium` so it uses
+	// bundled Chromium instead of defaulting to a system Chrome channel.
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
+VALUES ('browser', 'stdio', $1, $2, '{}', false)
 ON CONFLICT (name) DO NOTHING`,
-		`["@playwright/mcp","--headless"]`); err != nil {
+		browserMCPCommand, browserMCPSeedArgs); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
+	}
+	if err := d.migrateStockBrowserMCP(); err != nil {
+		return fmt.Errorf("migrate browser mcp: %w", err)
 	}
 	// NOTE: the placeholder ScopeSentry data-source MCP (empty URL + empty X-API-Key,
 	// disabled) is seeded directly in schema.sql §F so a raw `psql < schema.sql` init

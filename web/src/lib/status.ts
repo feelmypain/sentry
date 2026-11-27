@@ -109,11 +109,20 @@ const delivery: Record<string, StatusMeta> = {
   skipped: { label: "Skipped", tone: "neutral" },
 };
 
+const report_state: Record<string, StatusMeta> = {
+  none: { label: "Not reported", tone: "neutral" },
+  submitted: { label: "Submitted", tone: "blue" },
+  accepted: { label: "Accepted", tone: "green" },
+  rejected: { label: "Rejected", tone: "red" },
+  duplicate: { label: "Duplicate", tone: "slate" },
+};
+
 const maps = {
   intent,
   task,
   severity,
   finding,
+  report_state,
   engine,
   goal,
   audit,

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/feelmypain/sentry/db"
+	"github.com/feelmypain/sentry/egress"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -449,7 +450,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		client.Transport = tr
 		defer tr.CloseIdleConnections()
 	}
-	resp, err := client.Do(req)
+	resp, err := egress.Do(runCtx, client, req)
 	if err != nil {
 		return actool.Errorf("request failed: " + err.Error()), nil
 	}

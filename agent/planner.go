@@ -359,7 +359,7 @@ Don't duplicate, don't pad; but when the goal is unmet and there's an uncovered,
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir)
+	return body + artifactSpec(workDir) + noiseProfileTail()
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution

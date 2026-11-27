@@ -55,6 +55,63 @@ func TestPoolProfilesOrder(t *testing.T) {
 	}
 }
 
+func TestDecodeStrMapAlwaysWritable(t *testing.T) {
+	for name, raw := range map[string]json.RawMessage{
+		"nil":     nil,
+		"empty":   json.RawMessage(""),
+		"null":    json.RawMessage("null"),
+		"invalid": json.RawMessage(`["not","an","object"]`),
+	} {
+		m := DecodeStrMap(raw)
+		if m == nil {
+			t.Fatalf("%s: DecodeStrMap returned nil", name)
+		}
+		m["NODE_EXTRA_CA_CERTS"] = "/tmp/ca.pem"
+		if m["NODE_EXTRA_CA_CERTS"] != "/tmp/ca.pem" {
+			t.Fatalf("%s: map write failed", name)
+		}
+	}
+	got := DecodeStrMap(json.RawMessage(`{"FOO":"bar"}`))
+	if got["FOO"] != "bar" {
+		t.Fatalf("valid object: got %+v", got)
+	}
+}
+
+func TestOllamaProfilePool(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	id, err := d.SaveProfile(&LLMProfile{
+		Name: "t-ollama-local", Format: "ollama", BaseURL: "http://127.0.0.1:11434/v1",
+		Model: "qwen3:32b", APIKey: "", Priority: 5,
+	})
+	if err != nil {
+		t.Fatalf("SaveProfile ollama: %v", err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+
+	got, err := d.ProfileByID(id)
+	if err != nil || got == nil || got.Format != "ollama" || got.APIKey != "" {
+		t.Fatalf("ProfileByID ollama: %+v err=%v", got, err)
+	}
+	chain, err := d.PoolProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, p := range chain {
+		if p.ID == id {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("keyless ollama profile %d excluded from PoolProfiles", id)
+	}
+}
+
 func TestDeleteProfileContextHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

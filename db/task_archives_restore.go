@@ -362,48 +362,56 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 	return exists
 }
 
+// fillArchiveDefaults populates NOT NULL column defaults that json_populate_recordset
+// would otherwise insert as NULL when restoring archives predating newer columns.
+func fillArchiveDefaults(table string, raw json.RawMessage) (json.RawMessage, error) {
+	if (table != "side_question_sessions" && table != "side_question_requests" && table != "findings") || len(raw) == 0 {
+		return raw, nil
+	}
+	var rows []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, err
+	}
+	switch table {
+	case "side_question_sessions":
+		for _, row := range rows {
+			if len(row["memory"]) == 0 || string(row["memory"]) == "null" {
+				row["memory"] = json.RawMessage(`{}`)
+			}
+		}
+	case "side_question_requests":
+		for _, row := range rows {
+			if len(row["context_info"]) == 0 || string(row["context_info"]) == "null" {
+				row["context_info"] = json.RawMessage(`{}`)
+			}
+		}
+	case "findings":
+		stringCols := []string{
+			"cvss_vector", "cwe", "cve", "confidence", "confidence_rationale",
+			"counterevidence", "remediation", "assumptions", "poc_script",
+		}
+		for _, row := range rows {
+			if len(row["report_state"]) == 0 || string(row["report_state"]) == "null" {
+				row["report_state"] = json.RawMessage(`"none"`)
+			}
+			for _, col := range stringCols {
+				if len(row[col]) == 0 || string(row[col]) == "null" {
+					row[col] = json.RawMessage(`""`)
+				}
+			}
+			if len(row["cvss_score"]) == 0 || string(row["cvss_score"]) == "null" {
+				row["cvss_score"] = json.RawMessage(`0`)
+			}
+		}
+	}
+	return json.Marshal(rows)
+}
+
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
-	// json_populate_recordset inserts NULL for absent columns, bypassing SQL
-	// defaults. Preserve compatibility with archives predating newer NOT NULL columns.
-	if (table == "side_question_sessions" || table == "side_question_requests" || table == "findings") && len(raw) > 0 {
-		var rows []map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &rows); err != nil {
-			return err
-		}
-		switch table {
-		case "side_question_sessions":
-			for _, row := range rows {
-				if len(row["memory"]) == 0 || string(row["memory"]) == "null" {
-					row["memory"] = json.RawMessage(`{}`)
-				}
-			}
-		case "side_question_requests":
-			for _, row := range rows {
-				if len(row["context_info"]) == 0 || string(row["context_info"]) == "null" {
-					row["context_info"] = json.RawMessage(`{}`)
-				}
-			}
-		case "findings":
-			stringCols := []string{
-				"cvss_vector", "cwe", "cve", "confidence", "confidence_rationale",
-				"counterevidence", "remediation", "assumptions", "poc_script",
-			}
-			for _, row := range rows {
-				for _, col := range stringCols {
-					if len(row[col]) == 0 || string(row[col]) == "null" {
-						row[col] = json.RawMessage(`""`)
-					}
-				}
-				if len(row["cvss_score"]) == 0 || string(row["cvss_score"]) == "null" {
-					row["cvss_score"] = json.RawMessage(`0`)
-				}
-			}
-		}
-		var err error
-		raw, err = json.Marshal(rows)
-		if err != nil {
-			return err
-		}
+	var err error
+	raw, err = fillArchiveDefaults(table, raw)
+	if err != nil {
+		return err
 	}
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
@@ -417,7 +425,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	if rawRowCount(raw) == 0 {
 		return nil
 	}
-	_, err := tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(raw))
+	_, err = tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(raw))
 	return err
 }
 

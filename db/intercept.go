@@ -71,8 +71,20 @@ func (d *DB) ListInterceptRules() ([]InterceptRule, error) {
 	return out, rows.Err()
 }
 
+// ValidInterceptMatchType reports whether matchType is an allowed intercept_rules.match_type value.
+func ValidInterceptMatchType(matchType string) bool {
+	switch matchType {
+	case "string", "regex", "argv":
+		return true
+	}
+	return false
+}
+
 // CreateInterceptRule inserts a new rule.
 func (d *DB) CreateInterceptRule(name, matchTarget, matchType, pattern, action, message string, priority int, enabled bool, timeoutEnabled bool, timeoutSeconds int, timeoutAction string) (InterceptRule, error) {
+	if !ValidInterceptMatchType(matchType) {
+		return InterceptRule{}, fmt.Errorf("invalid intercept match_type: %q", matchType)
+	}
 	row := d.QueryRow(`
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
@@ -83,6 +95,9 @@ RETURNING `+interceptRuleCols,
 
 // UpdateInterceptRule replaces all editable fields of an existing rule.
 func (d *DB) UpdateInterceptRule(id int64, name, matchTarget, matchType, pattern, action, message string, priority int, enabled bool, timeoutEnabled bool, timeoutSeconds int, timeoutAction string) (InterceptRule, error) {
+	if !ValidInterceptMatchType(matchType) {
+		return InterceptRule{}, fmt.Errorf("invalid intercept match_type: %q", matchType)
+	}
 	row := d.QueryRow(`
 UPDATE intercept_rules
    SET name=$2, enabled=$3, priority=$4, match_target=$5,

@@ -313,9 +313,10 @@ type FindingDTO struct {
 	FindingID string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
 	VulnClass string `json:"vulnclass"`
 	Name      string `json:"name,omitempty"` // vulnerability name; when empty the frontend falls back to vulnclass
-	Severity  string `json:"severity"`       // critical | high | medium | low
-	Status    string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
-	Summary   string `json:"summary"`
+	Severity    string `json:"severity"`       // critical | high | medium | low
+	Status      string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
+	ReportState string `json:"report_state"`   // none | submitted | accepted | rejected | duplicate
+	Summary     string `json:"summary"`
 	Evidence  string `json:"evidence"`
 	Report    string `json:"report,omitempty"` // detailed report (Markdown); only returned by the detail endpoint, empty in lists
 
@@ -407,6 +408,7 @@ func findingDTO(n *db.Node) FindingDTO {
 		Name:                p.Name,
 		Severity:            p.Severity,
 		Status:              db.FindingPending,
+		ReportState:         db.FindingReportNone,
 		Summary:             p.Summary,
 		Evidence:            rawString(p.Evidence),
 		TS:                  rfc3339(n.CreatedAt),
@@ -447,6 +449,9 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 		if m, ok := meta[n.ID]; ok {
 			d.FindingID = i64s(m.ID)
 			d.Status = m.Status
+			if m.ReportState != "" {
+				d.ReportState = m.ReportState
+			}
 			d.TrafficCount = m.TrafficCount
 			d.Assets = findingAssetDTOs(m.AssetIDs, assets)
 		}
@@ -474,6 +479,10 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 	if status == "" {
 		status = db.FindingPending
 	}
+	reportState := f.ReportState
+	if reportState == "" {
+		reportState = db.FindingReportNone
+	}
 	d := FindingDTO{
 		ID:           i64s(f.ID),
 		FindingID:    i64s(f.ID),
@@ -483,6 +492,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Name:                f.Name,
 		Severity:            f.Severity,
 		Status:              status,
+		ReportState:         reportState,
 		Summary:             f.Summary,
 		Evidence:            f.Evidence,
 		Report:              f.Report,

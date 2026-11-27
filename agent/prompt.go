@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"text/template"
 	"time"
+
+	"github.com/feelmypain/sentry/egress"
 )
 
 // PromptOverride, if set, returns the stored system-prompt template for an agent
@@ -50,6 +52,17 @@ func renderSystem(agentKey, def string, vars any) string {
 		return out
 	}
 	return def
+}
+
+// noiseProfileTail returns the code-owned target-noise prompt suffix for the
+// active egress profile, or "" when egress.CurrentProfile() is off (keeping
+// system prompts byte-for-byte unchanged by default).
+func noiseProfileTail() string {
+	block := NoisePromptBlock(egress.CurrentProfile())
+	if block == "" {
+		return ""
+	}
+	return "\n\n" + block
 }
 
 func renderTmpl(tmpl string, vars any) (string, error) {

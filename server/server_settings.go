@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/feelmypain/sentry/db"
+	"github.com/feelmypain/sentry/egress"
 	"github.com/feelmypain/sentry/selfupdate"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -58,6 +59,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
 		"update_repo":                s.updateRepo(),
 		"default_update_repo":        selfupdate.Repo,
+		"noise_profile":              string(egress.CurrentProfile()),
 	}
 }
 
@@ -132,10 +134,27 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
 		// GitHub release repository ("owner/repo") used by the in-app updater; owner-only.
 		UpdateRepo *string `json:"update_repo"`
+		// Target Noise Governor preset ("off" | "quiet" | "balanced" | "aggressive"); applies live without rebuilding agents.
+		NoiseProfile *string `json:"noise_profile"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.NoiseProfile != nil {
+		prof, ok := egress.ValidProfile(*req.NoiseProfile)
+		if !ok {
+			writeErr(w, 400, "noise_profile must be off, quiet, balanced, or aggressive")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingNoiseProfile, string(prof)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if err := egress.SetProfile(prof); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 	}
 	if req.UpdateRepo != nil {
 		if !isOwner(r) {

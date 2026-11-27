@@ -27,7 +27,7 @@ import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { fmtDateTime } from "@/lib/format";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingStatus, Severity } from "@/lib/types";
+import type { Finding, FindingStatus, ReportState, Severity } from "@/lib/types";
 
 import { FindingLineageView } from "./lineage";
 
@@ -43,6 +43,7 @@ const FINDING_STATUSES: FindingStatus[] = [
   "duplicate",
   "risk_accepted",
 ];
+const REPORT_STATES: ReportState[] = ["none", "submitted", "accepted", "rejected", "duplicate"];
 
 // FieldRow is one label/value line in the right-hand status panel.
 function FieldRow({ label, children }: { label: string; children: React.ReactNode }) {
@@ -102,11 +103,28 @@ function FindingDetailInner() {
       const prev = finding.status;
       setFinding({ ...finding, status: next });
       try {
-        const updated = await api.setFindingStatus(id, next);
+        const updated = await api.patchFinding(id, { status: next });
         setFinding(updated);
         toast.success(`Status changed to "${statusMeta("finding", next).label}"`);
       } catch (e) {
         setFinding((cur) => (cur ? { ...cur, status: prev } : cur));
+        toast.error("Update failed: " + (e as Error).message);
+      }
+    },
+    [canManageFindings, finding, id],
+  );
+
+  const changeReportState = React.useCallback(
+    async (next: ReportState) => {
+      const current = finding?.report_state ?? "none";
+      if (!canManageFindings || !finding || finding.inherited || next === current) return;
+      setFinding({ ...finding, report_state: next });
+      try {
+        const updated = await api.patchFinding(id, { report_state: next });
+        setFinding(updated);
+        toast.success(`Report state changed to "${statusMeta("report_state", next).label}"`);
+      } catch (e) {
+        setFinding((cur) => (cur ? { ...cur, report_state: current } : cur));
         toast.error("Update failed: " + (e as Error).message);
       }
     },
@@ -150,6 +168,9 @@ function FindingDetailInner() {
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
+          {finding.report_state && finding.report_state !== "none" && (
+            <StatusBadge domain="report_state" value={finding.report_state} dot />
+          )}
           <CvssBadge score={finding.cvss_score} vector={finding.cvss_vector} />
           {finding.cvss_vector?.trim() && (
             <code
@@ -344,6 +365,31 @@ function FindingDetailInner() {
                           {FINDING_STATUSES.map((st) => (
                             <SelectItem key={st} value={st}>
                               {statusMeta("finding", st).label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  )}
+                </FieldRow>
+
+                {/* Report state */}
+                <FieldRow label="Report state">
+                  {readOnly ? (
+                    <StatusBadge domain="report_state" value={finding.report_state ?? "none"} dot />
+                  ) : (
+                    <Select
+                      value={finding.report_state ?? "none"}
+                      onValueChange={(v) => changeReportState(v as ReportState)}
+                    >
+                      <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
+                        <StatusBadge domain="report_state" value={finding.report_state ?? "none"} dot />
+                      </SelectTrigger>
+                      <SelectContent position="popper" align="end">
+                        <SelectGroup>
+                          {REPORT_STATES.map((rs) => (
+                            <SelectItem key={rs} value={rs}>
+                              {statusMeta("report_state", rs).label}
                             </SelectItem>
                           ))}
                         </SelectGroup>

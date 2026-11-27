@@ -57,6 +57,7 @@ import type {
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
+  InterceptBatchDecisionResult,
   InterceptDetail,
   InterceptPending,
   InterceptRule,
@@ -74,12 +75,14 @@ import type {
   MCPTool,
   MissingSkill,
   ModelTokenStat,
+  NoiseSnapshot,
   NotificationChannel,
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  ReportState,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -110,7 +113,11 @@ import type {
   TrafficDetail,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
+  TrafficHARExportParams,
+  TrafficHARImportResult,
   TrafficHost,
+  TrafficReplayRequest,
+  TrafficReplayResponse,
   TrafficResp,
   UpdateCheck,
   UsageStats,
@@ -242,11 +249,27 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
   const p = new URLSearchParams();
   if (q.severity && q.severity !== "all") p.set("severity", q.severity);
   if (q.status && q.status !== "all") p.set("status", q.status);
+  if (q.reportState && q.reportState !== "all") p.set("report_state", q.reportState);
   if (q.vulnclass && q.vulnclass !== "all") p.set("vulnclass", q.vulnclass);
   if (q.task && q.task !== "all") p.set("task_id", q.task);
   if (q.query?.trim()) p.set("q", q.query.trim());
   if (q.sort) p.set("sort", q.sort);
   if (q.assetScope) p.set("asset_scope", q.assetScope);
+  return p;
+}
+
+function trafficHARExportParams(params: TrafficHARExportParams = {}): URLSearchParams {
+  const p = new URLSearchParams();
+  if (params.host?.trim()) p.set("host", params.host.trim());
+  if (params.method && params.method !== "all") p.set("method", params.method);
+  if (params.q?.trim()) p.set("q", params.q.trim());
+  if (params.body?.trim()) p.set("body", params.body.trim());
+  if (params.path?.trim()) p.set("path", params.path.trim());
+  if (params.status && params.status !== "all") p.set("status", params.status);
+  if (params.respMin?.trim()) p.set("resp_min", params.respMin.trim());
+  if (params.respMax?.trim()) p.set("resp_max", params.respMax.trim());
+  if (params.limit && params.limit > 0) p.set("limit", String(params.limit));
+  if (params.ids && params.ids.length > 0) p.set("ids", params.ids.join(","));
   return p;
 }
 
@@ -852,10 +875,32 @@ export const api = {
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
   setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
   setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
+  patchFinding: (
+    id: string,
+    patchOrStatus:
+      | FindingStatus
+      | string
+      | {
+          status?: FindingStatus | string;
+          report_state?: ReportState;
+          severity?: Severity;
+          name?: string;
+          vulnclass?: string;
+        },
+  ) =>
+    patch<Finding>(
+      `/exploration/findings/${id}`,
+      typeof patchOrStatus === "string" ? { status: patchOrStatus } : patchOrStatus,
+    ),
+  bulkUpdateFindingsStatus: (req: {
+    ids: Array<number | string>;
+    status?: FindingStatus | string;
+    report_state?: ReportState;
+  }) => post<{ updated: number; ids?: number[] }>("/findings/bulk-status", req),
   // Save a vulnerability's name/class/severity in one call (for inline editing in the findings list), only sending the fields present.
   updateFinding: (
     id: string,
-    fields: { name?: string; vulnclass?: string; severity?: Severity; status?: FindingStatus },
+    fields: { name?: string; vulnclass?: string; severity?: Severity; status?: FindingStatus; report_state?: ReportState },
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // Delete a vulnerability: remove the findings record + source exploration node (it disappears from the findings list/task findings tab/exploration graph at once).
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
@@ -997,10 +1042,56 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+  importTrafficHAR: (harJson: string) =>
+    http<TrafficHARImportResult>("/traffic/import/har", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: harJson,
+    }),
+  exportTrafficHARUrl: (params: TrafficHARExportParams = {}) => {
+    const qs = trafficHARExportParams(params).toString();
+    return `/api/traffic/export/har${qs ? `?${qs}` : ""}`;
+  },
+  exportTrafficHAR: async (params: TrafficHARExportParams = {}) => {
+    const qs = trafficHARExportParams(params).toString();
+    let blob: Blob;
+    let filename = "sentry-traffic.har";
+    if (MOCK) {
+      const har = await mockHandle<unknown>("GET", `/traffic/export/har${qs ? `?${qs}` : ""}`);
+      blob = new Blob([JSON.stringify(har, null, 2)], { type: "application/json" });
+    } else {
+      const token = getToken();
+      const r = await fetch(`/api/traffic/export/har${qs ? `?${qs}` : ""}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!r.ok) {
+        const text = await r.text().catch(() => "");
+        throw new Error(text.trim() || `HAR export failed (${r.status})`);
+      }
+      blob = await r.blob();
+      const disp = r.headers.get("Content-Disposition") ?? "";
+      const match = disp.match(/filename="?([^"]+)"?/);
+      if (match?.[1]) filename = match[1];
+    }
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objUrl);
+  },
+  replayTraffic: (req: TrafficReplayRequest) => post<TrafficReplayResponse>("/traffic/replay", req),
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  noiseStats: () =>
+    get<NoiseSnapshot>("/settings/noise").then((r) => ({
+      ...r,
+      hosts: arr(r?.hosts),
+    })),
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
     web_search_backend?: string;
@@ -1407,6 +1498,12 @@ export const api = {
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied") =>
     post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
+  batchDecideApprovals: (ids: number[], decision: "allow" | "deny", reason?: string) =>
+    post<InterceptBatchDecisionResult>("/intercept/approvals/batch", {
+      ids,
+      decision,
+      ...(reason ? { reason } : {}),
+    }),
   interceptExecution: (id: number, conversationId?: number) =>
     get<import("@/lib/types").InterceptExecution>(
       `/intercept/history/${id}/execution${conversationId ? `?conversation=${conversationId}` : ""}`,

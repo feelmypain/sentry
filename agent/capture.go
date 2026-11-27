@@ -37,6 +37,12 @@ func captureRun(ctx context.Context, opts agentcore.Options, input string, emit 
 func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
 	defer auditTrace.Finish()
+	// Observe each model call's stop reason so provider refusals are reported
+	// accurately in terminalText and suppress idle-turn retries. Reuse an
+	// existing tracker if the caller (e.g. server/engine.go) already attached one.
+	if StopTrackerFrom(ctx) == nil {
+		ctx, _ = WithStopTracker(ctx)
+	}
 	var reason harness.TerminalReason
 	rec := func(r db.Activity) {
 		if r.Kind == "text" || r.Kind == "tool_result" {

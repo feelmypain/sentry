@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -177,16 +178,46 @@ func (d Database) buildDSN() string {
 	return u.String()
 }
 
-// String is a redacted view of the resolved DSN (password masked) for logging.
+// libpqPassword matches a libpq keyword-value password field, including
+// single-quoted values with spaces or escapes (\', \\, '') and double-quoted values.
+var libpqPassword = regexp.MustCompile(`(?i)\b(password)\s*=\s*(?:'(?:\\.|''|[^'\\])*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$)|\S*)`)
+
+// urlQueryPassword matches ?password=... or &password=... in malformed URLs
+// where url.Parse fails.
+var urlQueryPassword = regexp.MustCompile(`(?i)([?&]password)=([^&#\s]*)`)
+
+// urlUserinfoPassword matches :password@ in malformed URLs where url.Parse fails.
+var urlUserinfoPassword = regexp.MustCompile(`(://[^/\s:@]*):([^@\s/]*)@`)
+
+// Redact returns a log-safe view of a PostgreSQL DSN with passwords masked across
+// URL userinfo, URL query parameters (?password= / &password=), and libpq
+// keyword-value pairs (including quoted values with spaces and escapes).
 func Redact(dsn string) string {
-	u, err := url.Parse(dsn)
-	if err != nil {
+	if dsn == "" {
 		return dsn
 	}
-	if u.User != nil {
-		if _, hasPw := u.User.Password(); hasPw {
-			u.User = url.UserPassword(u.User.Username(), "****")
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql" || (u.Scheme != "" && u.Host != "")) {
+		if u.User != nil {
+			if _, hasPw := u.User.Password(); hasPw {
+				u.User = url.UserPassword(u.User.Username(), "****")
+			}
 		}
+		if u.RawQuery != "" {
+			q := u.Query()
+			changed := false
+			for k := range q {
+				if strings.EqualFold(k, "password") {
+					q.Set(k, "****")
+					changed = true
+				}
+			}
+			if changed {
+				u.RawQuery = q.Encode()
+			}
+		}
+		return u.String()
 	}
-	return fmt.Sprintf("%s", u.String())
+	redacted := urlUserinfoPassword.ReplaceAllString(dsn, `${1}:****@`)
+	redacted = urlQueryPassword.ReplaceAllString(redacted, `${1}=****`)
+	return libpqPassword.ReplaceAllString(redacted, `${1}=****`)
 }

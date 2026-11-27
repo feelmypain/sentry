@@ -211,6 +211,54 @@ const (
 	maxWindowK     = 1000 // cap at 1M tokens (user request)
 )
 
+// FormatOllama identifies a local/self-hosted Ollama server profile. Ollama
+// exposes an OpenAI-compatible Chat Completions endpoint at /v1, so on the wire
+// it speaks llm.FormatOpenAI; this distinct format lets callers treat Ollama
+// profiles as usable without an API key.
+const FormatOllama = "ollama"
+
+// DefaultOllamaBaseURL is the base URL of Ollama's OpenAI-compatible API to
+// which the provider appends /chat/completions.
+const DefaultOllamaBaseURL = "http://127.0.0.1:11434/v1"
+
+// ollamaPlaceholderKey is passed only to the underlying OpenAI-compatible HTTP
+// client when an Ollama config has no explicit API key, preventing the SDK from
+// rejecting an empty key or falling back to OPENAI_API_KEY.
+const ollamaPlaceholderKey = "ollama"
+
+// NormalizeOllamaBaseURL normalizes an Ollama base URL to its /v1 root: empty
+// becomes DefaultOllamaBaseURL, trailing slashes and known endpoint suffixes
+// (/chat/completions, /api/chat, /api/generate, /api) are stripped, duplicate
+// /v1/v1 segments are collapsed, and a missing /v1 suffix is appended.
+func NormalizeOllamaBaseURL(raw string) string {
+	b := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if b == "" {
+		return DefaultOllamaBaseURL
+	}
+	for _, suffix := range []string{"/chat/completions", "/api/chat", "/api/generate", "/api"} {
+		if strings.HasSuffix(b, suffix) {
+			b = strings.TrimRight(strings.TrimSuffix(b, suffix), "/")
+			break
+		}
+	}
+	if b == "" {
+		return DefaultOllamaBaseURL
+	}
+	for strings.HasSuffix(b, "/v1/v1") {
+		b = strings.TrimSuffix(b, "/v1")
+	}
+	if !strings.HasSuffix(b, "/v1") {
+		b += "/v1"
+	}
+	return b
+}
+
+// NeedsAPIKey reports whether this config's provider requires an API key.
+// Ollama runs keyless by default; cloud formats require a key.
+func (c Config) NeedsAPIKey() bool {
+	return c.Provider() != FormatOllama
+}
+
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
 // a 200K default; otherwise clamped to [32K, 1M] so compaction stays effective.
@@ -240,13 +288,13 @@ func compactionConfig(windowTokens int) *compaction.Config {
 
 // FromEnv resolves the LLM provider config:
 //
-//	SENTRY_LLM_PROVIDER = anthropic|openai (default: inferred from keys)
+//	SENTRY_LLM_PROVIDER = anthropic|openai|openai-responses|ollama (default: inferred from keys)
 //	SENTRY_LLM_MODEL    = model id        (default: per provider)
-//	SENTRY_LLM_BASE_URL = endpoint        (optional)
+//	SENTRY_LLM_BASE_URL = endpoint        (optional; ollama defaults to http://127.0.0.1:11434/v1)
 //	SENTRY_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
-//	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials
+//	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials (unused for ollama)
 func FromEnv() (Config, bool) {
-	prov := os.Getenv("SENTRY_LLM_PROVIDER")
+	prov := strings.ToLower(strings.TrimSpace(os.Getenv("SENTRY_LLM_PROVIDER")))
 	anthKey := os.Getenv("ANTHROPIC_API_KEY")
 	oaiKey := os.Getenv("OPENAI_API_KEY")
 
@@ -281,6 +329,15 @@ func FromEnv() (Config, bool) {
 		if c.Model == "" {
 			c.Model = "gpt-5"
 		}
+	case FormatOllama:
+		c.Format = FormatOllama
+		// Deliberately never inherit OPENAI_API_KEY or ANTHROPIC_API_KEY so cloud
+		// credentials are never sent to a local/self-hosted Ollama server.
+		c.APIKey = ""
+		c.BaseURL = NormalizeOllamaBaseURL(c.BaseURL)
+		if c.Model == "" {
+			c.Model = "llama3.2"
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		c.APIKey = anthKey
@@ -288,7 +345,7 @@ func FromEnv() (Config, bool) {
 			c.Model = "claude-opus-4-8"
 		}
 	}
-	if c.APIKey == "" {
+	if c.APIKey == "" && c.NeedsAPIKey() {
 		return Config{}, false
 	}
 	return c, true
@@ -306,7 +363,7 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		Proxy:   strings.TrimSpace(proxy),
 		Stream:  true, // streaming by default; callers override per profile
 	}
-	switch strings.TrimSpace(provider) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "openai":
 		c.Format = llm.FormatOpenAI
 		// provider appends "/chat/completions"; tolerate a full endpoint URL.
@@ -320,6 +377,12 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/responses"), "/")
 		if c.Model == "" {
 			c.Model = "gpt-5"
+		}
+	case FormatOllama:
+		c.Format = FormatOllama
+		c.BaseURL = NormalizeOllamaBaseURL(c.BaseURL)
+		if c.Model == "" {
+			c.Model = "llama3.2"
 		}
 	default:
 		c.Format = llm.FormatAnthropic
@@ -342,13 +405,15 @@ func isFalsy(s string) bool {
 	return false
 }
 
-// Provider returns the short provider name ("anthropic"/"openai").
+// Provider returns the short provider name ("anthropic"/"openai"/"openai-responses"/"ollama").
 func (c Config) Provider() string {
 	switch c.Format {
 	case llm.FormatOpenAI:
 		return "openai"
 	case llm.FormatOpenAIResponses:
 		return "openai-responses"
+	case FormatOllama:
+		return FormatOllama
 	}
 	return "anthropic"
 }
@@ -365,10 +430,20 @@ func (c Config) NewProvider() (llm.Provider, error) {
 }
 
 func (c Config) newProvider(client *http.Client) (llm.Provider, error) {
+	wireFormat := c.Format
+	baseURL := c.BaseURL
+	apiKey := c.APIKey
+	if wireFormat == FormatOllama {
+		wireFormat = llm.FormatOpenAI
+		baseURL = NormalizeOllamaBaseURL(baseURL)
+		if strings.TrimSpace(apiKey) == "" {
+			apiKey = ollamaPlaceholderKey
+		}
+	}
 	lc := llm.Config{
-		Format:     c.Format,
-		BaseURL:    c.BaseURL,
-		APIKey:     c.APIKey,
+		Format:     wireFormat,
+		BaseURL:    baseURL,
+		APIKey:     apiKey,
 		Model:      c.Model,
 		HTTPClient: client,
 	}

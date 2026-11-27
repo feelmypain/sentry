@@ -72,7 +72,12 @@ type ToolSet struct {
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
 	ownerNode int64
-	GoalMet   bool
+	// workBase is the server-configured data/workspace root directory. When set,
+	// file-reading domain tools (such as ingest_scan_output) verify that the
+	// caller's working directory lies strictly inside workBase without symlink
+	// traversal.
+	workBase string
+	GoalMet  bool
 	Reason    string
 	writes    WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
@@ -229,6 +234,10 @@ func (t *ToolSet) SetEnrich(e EnrichTrigger) { t.enrich = e }
 // intent node; planner/main: the begin root). Assets created/referenced while
 // ownerNode is set are anchored to it as lineage (not visibility).
 func (t *ToolSet) SetOwnerNode(id int64) { t.ownerNode = id }
+
+// SetWorkBase sets the trusted server workspace root under which run working
+// directories must reside.
+func (t *ToolSet) SetWorkBase(dir string) { t.workBase = strings.TrimSpace(dir) }
 
 // anchorOwner records a lineage edge from this run's owner node to an asset
 // (no-op if unset). Provenance only — the asset graph is global and shared, so
@@ -1435,12 +1444,15 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 // This is the home for observations and — importantly — negative results
 // ("port closed", "param not injectable", "no login found"). Such conclusions
 // must NOT be stuffed into the asset graph via upsert_asset.
+const factSourceToolOutput = "tool_output"
+
 // factItem is one fact for record_fact (batch or single).
 type factItem struct {
 	Summary    string            `json:"summary"`
 	Detail     string            `json:"detail"`
-	Evidence   string            `json:"evidence"`   // one line of key evidence (command + key output lines) supporting the conclusion, for later verification
-	Confidence string            `json:"confidence"` // observed (directly seen) | inferred (deduced from observations)
+	Evidence   string            `json:"evidence"`         // one line of key evidence (command + key output lines) supporting the conclusion, for later verification
+	Confidence string            `json:"confidence"`       // observed (directly seen) | inferred (deduced from observations)
+	Source     string            `json:"source,omitempty"` // provenance tag (e.g. tool_output for deterministic scanner ingestion)
 	IntentID   json.RawMessage   `json:"intent_id"`
 	AssetIDs   []json.RawMessage `json:"asset_ids"`
 }
@@ -1460,6 +1472,9 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	}
 	if c := strings.TrimSpace(it.Confidence); c != "" {
 		payload["confidence"] = c
+	}
+	if s := strings.TrimSpace(it.Source); s != "" {
+		payload["source"] = s
 	}
 	intent := pid(it.IntentID)
 	if intent <= 0 {

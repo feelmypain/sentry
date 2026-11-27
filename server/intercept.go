@@ -121,7 +121,7 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := validateInterceptRuleReq(req); err != nil {
+	if err := validateInterceptRuleReq(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -149,7 +149,7 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := validateInterceptRuleReq(req); err != nil {
+	if err := validateInterceptRuleReq(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -207,6 +207,58 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 
 // --- pending (ask) ---
 
+// interceptPendingDTO enriches a pending approval row with deterministic risk
+// scoring and an optional 1-click Bash argv prefix suggestion.
+type interceptPendingDTO struct {
+	db.InterceptPending
+	Risk                intercept.RiskReport `json:"risk"`
+	RiskLevel           string               `json:"risk_level"`
+	SuggestedArgvPrefix string               `json:"suggested_argv_prefix,omitempty"`
+}
+
+func pendingDTO(p db.InterceptPending) interceptPendingDTO {
+	risk := intercept.ScoreRisk(p.ToolName, p.ToolInput)
+	dto := interceptPendingDTO{
+		InterceptPending: p,
+		Risk:             risk,
+		RiskLevel:        risk.Level,
+	}
+	if p.Status == "pending" {
+		if prefix, err := intercept.AlwaysAllowPrefix(p.ToolName, p.ToolInput); err == nil && len(prefix) > 0 {
+			dto.SuggestedArgvPrefix = strings.Join(prefix, " ")
+		}
+	}
+	return dto
+}
+
+// interceptApprovalRowDTO enriches approval history rows with deterministic
+// risk scoring (and suggested argv prefix while still pending).
+type interceptApprovalRowDTO struct {
+	db.InterceptApprovalRow
+	Risk                intercept.RiskReport `json:"risk"`
+	RiskLevel           string               `json:"risk_level"`
+	SuggestedArgvPrefix string               `json:"suggested_argv_prefix,omitempty"`
+}
+
+func approvalRowDTOs(rows []db.InterceptApprovalRow) []interceptApprovalRowDTO {
+	out := make([]interceptApprovalRowDTO, 0, len(rows))
+	for _, row := range rows {
+		risk := intercept.ScoreRisk(row.ToolName, row.ToolInput)
+		dto := interceptApprovalRowDTO{
+			InterceptApprovalRow: row,
+			Risk:                 risk,
+			RiskLevel:            risk.Level,
+		}
+		if row.Status == "pending" {
+			if prefix, err := intercept.AlwaysAllowPrefix(row.ToolName, row.ToolInput); err == nil && len(prefix) > 0 {
+				dto.SuggestedArgvPrefix = strings.Join(prefix, " ")
+			}
+		}
+		out = append(out, dto)
+	}
+	return out
+}
+
 func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -217,10 +269,11 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if pending == nil {
-		pending = []db.InterceptPending{}
+	out := make([]interceptPendingDTO, 0, len(pending))
+	for _, p := range pending {
+		out = append(out, pendingDTO(p))
 	}
-	writeJSON(w, 200, map[string]any{"pending": pending})
+	writeJSON(w, 200, map[string]any{"pending": out})
 }
 
 func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
@@ -242,7 +295,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
-	writeJSON(w, 200, p)
+	writeJSON(w, 200, pendingDTO(*p))
 }
 
 func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) {
@@ -277,7 +330,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 		if items == nil {
 			items = []db.InterceptApprovalRow{}
 		}
-		writeJSON(w, 200, map[string]any{"items": items, "total": len(items)})
+		writeJSON(w, 200, map[string]any{"items": approvalRowDTOs(items), "total": len(items)})
 		return
 	}
 	page, size := interceptPageParams(q)
@@ -289,7 +342,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 	if items == nil {
 		items = []db.InterceptApprovalRow{}
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
+	writeJSON(w, 200, map[string]any{"items": approvalRowDTOs(items), "total": total, "page": page, "page_size": size})
 }
 
 func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
@@ -312,7 +365,7 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 		if items == nil {
 			items = []db.InterceptApprovalRow{}
 		}
-		writeJSON(w, 200, map[string]any{"items": items, "total": len(items)})
+		writeJSON(w, 200, map[string]any{"items": approvalRowDTOs(items), "total": len(items)})
 		return
 	}
 	page, size := interceptPageParams(q)
@@ -324,7 +377,7 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []db.InterceptApprovalRow{}
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
+	writeJSON(w, 200, map[string]any{"items": approvalRowDTOs(items), "total": total, "page": page, "page_size": size})
 }
 
 func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
@@ -383,6 +436,78 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+const maxBatchApprovals = 100
+
+type batchApprovalResult struct {
+	ID    int64  `json:"id"`
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+// interceptBatchDecide settles up to 100 pending approval requests in one call.
+// Accepts decision values "allow"/"allowed" or "deny"/"denied". One failed ID
+// (e.g. already decided) is recorded per-ID without aborting the remaining IDs.
+func (s *Server) interceptBatchDecide(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs      []int64 `json:"ids"`
+		Decision string  `json:"decision"`
+		Reason   string  `json:"reason,omitempty"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var allowed bool
+	switch strings.ToLower(strings.TrimSpace(req.Decision)) {
+	case "allow", "allowed":
+		allowed = true
+	case "deny", "denied":
+		allowed = false
+	default:
+		writeErr(w, http.StatusBadRequest, "decision must be allow/allowed or deny/denied")
+		return
+	}
+	if len(req.IDs) == 0 || len(req.IDs) > maxBatchApprovals {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("ids must list between 1 and %d pending ids", maxBatchApprovals))
+		return
+	}
+	seen := make(map[int64]bool, len(req.IDs))
+	ids := make([]int64, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		if id <= 0 {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("bad pending id %d", id))
+			return
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if s.m == nil || s.m.interceptor == nil {
+		writeErr(w, http.StatusServiceUnavailable, "interceptor is not available")
+		return
+	}
+	results := make([]batchApprovalResult, 0, len(ids))
+	settled := 0
+	for _, id := range ids {
+		res := batchApprovalResult{ID: id, OK: true}
+		if err := s.m.interceptor.Decide(id, allowed); err != nil {
+			res.OK = false
+			res.Error = err.Error()
+		} else {
+			settled++
+		}
+		results = append(results, res)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settled":   settled,
+		"updated":   settled,
+		"succeeded": settled,
+		"failed":    len(ids) - settled,
+		"results":   results,
+	})
 }
 
 // --- tool-config (global tool interception scope) ---
@@ -485,7 +610,7 @@ type interceptRuleReq struct {
 	TimeoutAction  string `json:"timeout_action"`
 }
 
-func validateInterceptRuleReq(req interceptRuleReq) error {
+func validateInterceptRuleReq(req *interceptRuleReq) error {
 	if req.Name == "" {
 		return fmt.Errorf("name must not be empty")
 	}
@@ -495,11 +620,11 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 		return fmt.Errorf("match_target must be tool_name or tool_input")
 	}
 	switch req.MatchType {
-	case "string", "regex":
+	case "string", "regex", "argv":
 	default:
-		return fmt.Errorf("match_type must be string or regex")
+		return fmt.Errorf("match_type must be string, regex, or argv")
 	}
-	if req.Pattern == "" {
+	if strings.TrimSpace(req.Pattern) == "" {
 		return fmt.Errorf("pattern must not be empty")
 	}
 	switch req.Action {
@@ -512,7 +637,45 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 			return fmt.Errorf("pattern is not a valid regex: %w", err)
 		}
 	}
+	if req.MatchType == "argv" {
+		if req.MatchTarget != "tool_input" {
+			return fmt.Errorf("argv rules require match_target=tool_input")
+		}
+		tokens, err := parseAndValidateArgvRule(req.Pattern, req.Action)
+		if err != nil {
+			return err
+		}
+		canonical, err := json.Marshal(tokens)
+		if err != nil {
+			return err
+		}
+		req.Pattern = string(canonical)
+	}
 	return nil
+}
+
+// parseAndValidateArgvRule parses an argv rule pattern (either a JSON array like
+// `["nmap"]` or a plain shell prefix like `nmap`). For allow rules it enforces
+// the arbitrary-code-execution denylist via intercept.ValidateArgvRule; for
+// deny/ask rules it validates syntax and token safety without blocking
+// denylisted commands so operators can explicitly deny or ask on shells/tools.
+func parseAndValidateArgvRule(pattern, action string) ([]string, error) {
+	if action == "allow" {
+		return intercept.ValidateArgvRule(pattern)
+	}
+	trimmed := strings.TrimSpace(pattern)
+	if strings.HasPrefix(trimmed, "[") {
+		return intercept.ParseArgvPattern(trimmed)
+	}
+	tokens, err := intercept.ArgvPrefix(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid argv rule pattern: %w", err)
+	}
+	canonical, err := json.Marshal(tokens)
+	if err != nil {
+		return nil, err
+	}
+	return intercept.ParseArgvPattern(string(canonical))
 }
 
 func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {

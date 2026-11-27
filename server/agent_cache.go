@@ -294,7 +294,7 @@ var defaultSkillDirCache = newSkillDirCacheStore(nil)
 // Returns a fresh slice copy so callers can build isolated skill.Registry instances
 // with per-run OnInvoke closures.
 func cachedLoadSkillDir(skillDir string) ([]skill.Skill, error) {
-	return defaultSkillDirCache.load(skillDir, skill.LoadDir)
+	return defaultSkillDirCache.load(skillDir, loadSkillsConfined)
 }
 
 // invalidateSkillDirCache clears the cached skill snapshot for skillDir

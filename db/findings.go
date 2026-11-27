@@ -31,6 +31,7 @@ type DBFinding struct {
 	Worker          string
 	AssetIDs        []int64
 	Status          string
+	ReportState     string `json:"report_state"` // none / submitted / accepted / rejected / duplicate; separate from Status
 	Report          string // Detailed report (Markdown); only populated by GetFinding, omitted from list queries
 	CreatedAt       time.Time
 	TaskDescription string // populated via LEFT JOIN on tasks
@@ -79,6 +80,25 @@ func ValidFindingStatus(s string) bool {
 	switch s {
 	case FindingPending, FindingInProgress, FindingConfirmed, FindingResolved, FindingFixed,
 		FindingFalsePositive, FindingIgnored, FindingDuplicate, FindingRiskAccepted:
+		return true
+	}
+	return false
+}
+
+// Finding report stages (findings.report_state), tracked separately from triage status.
+const (
+	FindingReportNone      = "none"
+	FindingReportSubmitted = "submitted"
+	FindingReportAccepted  = "accepted"
+	FindingReportRejected  = "rejected"
+	FindingReportDuplicate = "duplicate"
+)
+
+// ValidReportState reports whether s is a known finding report stage.
+func ValidReportState(s string) bool {
+	switch s {
+	case FindingReportNone, FindingReportSubmitted, FindingReportAccepted,
+		FindingReportRejected, FindingReportDuplicate:
 		return true
 	}
 	return false
@@ -147,23 +167,27 @@ func (d *DB) InsertFinding(f *DBFinding) (int64, error) {
 	if status == "" {
 		status = FindingPending
 	}
+	reportState := f.ReportState
+	if reportState == "" {
+		reportState = FindingReportNone
+	}
 	var id int64
 	err := d.QueryRow(
 		`INSERT INTO findings (
-			task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids, status, report,
+			task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids, status, report_state, report,
 			cvss_vector, cvss_score, cwe, cve, confidence, confidence_rationale, counterevidence, remediation, assumptions, poc_script
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-			$12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+			$13, $14, $15, $16, $17, $18, $19, $20, $21, $22
 		) RETURNING id`,
-		tid, nid, f.VulnClass, f.Name, f.Severity, f.Summary, f.Evidence, f.Worker, string(aidsJSON), status, f.Report,
+		tid, nid, f.VulnClass, f.Name, f.Severity, f.Summary, f.Evidence, f.Worker, string(aidsJSON), status, reportState, f.Report,
 		f.CVSSVector, f.CVSSScore, f.CWE, f.CVE, f.Confidence, f.ConfidenceRationale, f.Counterevidence, f.Remediation, f.Assumptions, f.PoCScript,
 	).Scan(&id)
 	return id, err
 }
 
 // UpdateFinding updates a finding's editable columns and structured metadata by ID.
-// An empty f.Status preserves the existing status. Returns rows affected.
+// Empty f.Status or f.ReportState preserves the existing column value. Returns rows affected.
 func (d *DB) UpdateFinding(f *DBFinding) (int64, error) {
 	if f == nil || f.ID <= 0 {
 		return 0, errors.New("finding id must be positive")
@@ -172,7 +196,8 @@ func (d *DB) UpdateFinding(f *DBFinding) (int64, error) {
 	if f.AssetIDs == nil {
 		aidsJSON = []byte("[]")
 	}
-	res, err := d.Exec(
+	var nodeID sql.NullInt64
+	err := d.QueryRow(
 		`UPDATE findings SET
 			vulnclass = $2,
 			name = $3,
@@ -181,25 +206,42 @@ func (d *DB) UpdateFinding(f *DBFinding) (int64, error) {
 			evidence = $6,
 			asset_ids = $7,
 			status = COALESCE(NULLIF($8, ''), status),
-			report = $9,
-			cvss_vector = $10,
-			cvss_score = $11,
-			cwe = $12,
-			cve = $13,
-			confidence = $14,
-			confidence_rationale = $15,
-			counterevidence = $16,
-			remediation = $17,
-			assumptions = $18,
-			poc_script = $19
-		WHERE id = $1`,
-		f.ID, f.VulnClass, f.Name, f.Severity, f.Summary, f.Evidence, string(aidsJSON), f.Status, f.Report,
+			report_state = COALESCE(NULLIF($9, ''), report_state),
+			report = $10,
+			cvss_vector = $11,
+			cvss_score = $12,
+			cwe = $13,
+			cve = $14,
+			confidence = $15,
+			confidence_rationale = $16,
+			counterevidence = $17,
+			remediation = $18,
+			assumptions = $19,
+			poc_script = $20
+		WHERE id = $1
+		RETURNING node_id`,
+		f.ID, f.VulnClass, f.Name, f.Severity, f.Summary, f.Evidence, string(aidsJSON), f.Status, f.ReportState, f.Report,
 		f.CVSSVector, f.CVSSScore, f.CWE, f.CVE, f.Confidence, f.ConfidenceRationale, f.Counterevidence, f.Remediation, f.Assumptions, f.PoCScript,
-	)
+	).Scan(&nodeID)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	if nodeID.Valid {
+		if f.Status != "" {
+			_, _ = d.Exec(`UPDATE exploration_nodes
+				SET payload = jsonb_set(payload, '{status}', to_jsonb($1::text))
+				WHERE id = $2`, f.Status, nodeID.Int64)
+		}
+		if f.ReportState != "" {
+			_, _ = d.Exec(`UPDATE exploration_nodes
+				SET payload = jsonb_set(payload, '{report_state}', to_jsonb($1::text))
+				WHERE id = $2`, f.ReportState, nodeID.Int64)
+		}
+	}
+	return 1, nil
 }
 
 // SetFindingMetadata updates only the structured metadata fields of a finding.
@@ -230,7 +272,7 @@ func (d *DB) SetFindingMetadata(id int64, m FindingMetadata) (int64, error) {
 // findingSelectCols is the column list (with task_description join) every finding
 // list query selects, so scanFinding stays in sync across callers.
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
-	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
+	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), COALESCE(f.report_state, 'none'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
 	       COALESCE(f.cvss_vector, ''), COALESCE(f.cvss_score, 0), COALESCE(f.cwe, ''), COALESCE(f.cve, ''),
@@ -244,7 +286,7 @@ func scanFindingRow(sc interface{ Scan(...any) error }, withReport bool) (*DBFin
 	var aidsJSON string
 	dest := []any{
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
+		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
 		&f.CVSSVector, &f.CVSSScore, &f.CWE, &f.CVE,
 		&f.Confidence, &f.ConfidenceRationale, &f.Counterevidence,
@@ -320,9 +362,10 @@ func (d *DB) ListFindingsForOwner(owner string, limit int) ([]*DBFinding, error)
 // filter on that column". Sort is "severity" (severity desc, then newest) or
 // anything else (newest first).
 type FindingFilter struct {
-	Severity  string // high | medium | low
-	Status    string // pending | false_positive | ignored | resolved
-	VulnClass string
+	Severity    string // high | medium | low
+	Status      string // pending | false_positive | ignored | resolved
+	ReportState string // none | submitted | accepted | rejected | duplicate
+	VulnClass   string
 	TaskID    string // task id (string form; empty/invalid = do not filter by task)
 	Owner     string // restrict to tasks owned by this account (empty = no restriction)
 	Query     string // fuzzy search keyword over name/class/summary/evidence/report body
@@ -357,6 +400,7 @@ func (f FindingFilter) where() (string, []any) {
 	}
 	add("severity", f.Severity)
 	add("status", f.Status)
+	add("report_state", f.ReportState)
 	add("vulnclass", f.VulnClass)
 	// task_id is a bigint column, compared as an integer (cannot use the text add above); empty/invalid values are ignored.
 	if f.TaskID == FindingUnassignedTask {
@@ -703,6 +747,8 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 type FindingStats struct {
 	Total       int                 `json:"total"`
 	Pending     int                 `json:"pending"`
+	Submitted   int                 `json:"submitted"`
+	Accepted    int                 `json:"accepted"`
 	Critical    int                 `json:"critical"`
 	High        int                 `json:"high"`
 	Medium      int                 `json:"medium"`
@@ -737,22 +783,26 @@ func (d *DB) FindingStatsForOwner(owner string) (*FindingStats, error) {
 		err = d.QueryRow(`SELECT
 			COUNT(*),
 			COUNT(*) FILTER (WHERE f.status = 'pending'),
+			COUNT(*) FILTER (WHERE f.report_state = 'submitted'),
+			COUNT(*) FILTER (WHERE f.report_state = 'accepted'),
 			COUNT(*) FILTER (WHERE f.severity = 'critical'),
 			COUNT(*) FILTER (WHERE f.severity = 'high'),
 			COUNT(*) FILTER (WHERE f.severity = 'medium'),
 			COUNT(*) FILTER (WHERE f.severity = 'low')
 			FROM findings f
 			JOIN tasks t ON f.task_id = t.id
-			WHERE t.owner = $1`, owner).Scan(&st.Total, &st.Pending, &st.Critical, &st.High, &st.Medium, &st.Low)
+			WHERE t.owner = $1`, owner).Scan(&st.Total, &st.Pending, &st.Submitted, &st.Accepted, &st.Critical, &st.High, &st.Medium, &st.Low)
 	} else {
 		err = d.QueryRow(`SELECT
 			COUNT(*),
 			COUNT(*) FILTER (WHERE status = 'pending'),
+			COUNT(*) FILTER (WHERE report_state = 'submitted'),
+			COUNT(*) FILTER (WHERE report_state = 'accepted'),
 			COUNT(*) FILTER (WHERE severity = 'critical'),
 			COUNT(*) FILTER (WHERE severity = 'high'),
 			COUNT(*) FILTER (WHERE severity = 'medium'),
 			COUNT(*) FILTER (WHERE severity = 'low')
-			FROM findings`).Scan(&st.Total, &st.Pending, &st.Critical, &st.High, &st.Medium, &st.Low)
+			FROM findings`).Scan(&st.Total, &st.Pending, &st.Submitted, &st.Accepted, &st.Critical, &st.High, &st.Medium, &st.Low)
 	}
 	if err != nil {
 		return nil, err
@@ -825,6 +875,8 @@ func (d *DB) FindingStatsForOwner(owner string) (*FindingStats, error) {
 		cold := aggregate.FindingStats
 		st.Total += cold.Total
 		st.Pending += cold.Pending
+		st.Submitted += cold.Submitted
+		st.Accepted += cold.Accepted
 		st.Critical += cold.Critical
 		st.High += cold.High
 		st.Medium += cold.Medium
@@ -899,18 +951,154 @@ func (d *DB) DeleteFindingsByTask(taskID int64) (int64, error) {
 	return res.RowsAffected()
 }
 
-// SetFindingStatus updates one finding's triage state. Returns rows affected.
+// SetFindingStatus updates one finding's triage state and mirrors it onto the
+// originating exploration node's payload under "status". Returns rows affected.
 //
 // Low-level setter: only changes status, does not register a notification event. Production
 // code changing status must go through SetFindingStatusWithNotify — calling this function
 // directly silently defeats the "status change notification". It is kept so use cases that
 // don't care about notifications (parameter validation, retest flow) can drive status alone.
 func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
-	res, err := d.Exec(`UPDATE findings SET status=$1 WHERE id=$2`, status, id)
+	return d.setFindingCol(id, "status", "status", status)
+}
+
+// SetFindingReportState updates one finding's report stage and mirrors it onto
+// the originating exploration node's payload under "report_state". It does not
+// emit a status-change notification.
+func (d *DB) SetFindingReportState(id int64, state string) error {
+	if !ValidReportState(state) {
+		return fmt.Errorf("invalid report state: %q", state)
+	}
+	n, err := d.setFindingCol(id, "report_state", "report_state", state)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrFindingNotFound
+	}
+	return nil
+}
+
+// MaxBulkFindingIDs is the upper bound on finding IDs accepted by a single
+// BulkUpdateFindingsStatus call.
+const MaxBulkFindingIDs = 500
+
+// BulkUpdateFindingsStatus updates triage status and/or report_state for up to
+// MaxBulkFindingIDs findings in a single transaction. At least one of status or
+// reportState must be non-empty. When ownerFilter is non-empty, only findings
+// belonging to tasks owned by ownerFilter are updated. Status transitions use
+// SetFindingStatusTx (recording notification events on actual changes and
+// mirroring status onto the finding's exploration node); report_state changes
+// mirror onto the exploration node without emitting notifications. Returns the
+// number of findings whose status or report_state changed.
+func (d *DB) BulkUpdateFindingsStatus(ctx context.Context, ids []int64, status, reportState, ownerFilter string) (int, error) {
+	if len(ids) > MaxBulkFindingIDs {
+		return 0, fmt.Errorf("too many finding ids: %d exceeds limit %d", len(ids), MaxBulkFindingIDs)
+	}
+	if status == "" && reportState == "" {
+		return 0, errors.New("at least one of status or report_state is required")
+	}
+	if status != "" && !ValidFindingStatus(status) {
+		return 0, fmt.Errorf("invalid finding status: %q", status)
+	}
+	if reportState != "" && !ValidReportState(reportState) {
+		return 0, fmt.Errorf("invalid report state: %q", reportState)
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	uniqueIDs := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return 0, nil
+	}
+
+	updated := 0
+	err := d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		updated = 0
+		for _, id := range uniqueIDs {
+			if ownerFilter != "" {
+				var owned bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+					SELECT 1 FROM findings f
+					JOIN tasks t ON t.id = f.task_id
+					WHERE f.id = $1 AND t.owner = $2
+				)`, id, ownerFilter).Scan(&owned); err != nil {
+					return err
+				}
+				if !owned {
+					continue
+				}
+			}
+			rowChanged := false
+			if status != "" {
+				_, found, changed, _, err := SetFindingStatusTx(ctx, tx, id, status)
+				if err != nil {
+					return err
+				}
+				if !found {
+					continue
+				}
+				if changed {
+					rowChanged = true
+				}
+			}
+			if reportState != "" {
+				_, found, changed, err := setFindingReportStateTx(ctx, tx, id, reportState)
+				if err != nil {
+					return err
+				}
+				if !found {
+					continue
+				}
+				if changed {
+					rowChanged = true
+				}
+			}
+			if rowChanged {
+				updated++
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	return updated, nil
+}
+
+func setFindingReportStateTx(ctx context.Context, tx *sql.Tx, id int64, state string) (from string, found bool, changed bool, err error) {
+	var nodeID sql.NullInt64
+	scanErr := tx.QueryRowContext(ctx, `SELECT COALESCE(report_state, 'none'), node_id
+FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&from, &nodeID)
+	if scanErr == sql.ErrNoRows {
+		return "", false, false, nil
+	}
+	if scanErr != nil {
+		return "", false, false, scanErr
+	}
+	found = true
+	if from == state {
+		return from, true, false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET report_state=$2 WHERE id=$1`, id, state); err != nil {
+		return from, true, false, err
+	}
+	if nodeID.Valid {
+		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
+			SET payload = jsonb_set(payload, '{report_state}', to_jsonb($1::text))
+			WHERE id = $2`, state, nodeID.Int64); err != nil {
+			return from, true, false, err
+		}
+	}
+	return from, true, true, nil
 }
 
 // SetFindingReportByNodeID sets the Markdown report on the standalone finding row
@@ -965,9 +1153,10 @@ func (d *DB) SetFindingVulnClass(id int64, vulnclass string) (int64, error) {
 type FindingMeta struct {
 	TrafficCount int
 
-	ID       int64
-	Status   string
-	AssetIDs []int64
+	ID          int64
+	Status      string
+	ReportState string
+	AssetIDs    []int64
 }
 
 // FindingMetaByNodeID maps a task's finding node ids to their standalone-row
@@ -985,7 +1174,7 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 	if taskID <= 0 {
 		return out, nil
 	}
-	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids, (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id) FROM findings
+	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), COALESCE(report_state,'none'), asset_ids, (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id) FROM findings
 		WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err
@@ -995,7 +1184,7 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		var nid int64
 		var m FindingMeta
 		var aidsJSON string
-		if err := rows.Scan(&nid, &m.ID, &m.Status, &aidsJSON, &m.TrafficCount); err != nil {
+		if err := rows.Scan(&nid, &m.ID, &m.Status, &m.ReportState, &aidsJSON, &m.TrafficCount); err != nil {
 			return out, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &m.AssetIDs)

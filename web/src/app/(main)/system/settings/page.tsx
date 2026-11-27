@@ -11,10 +11,12 @@ import {
   ExternalLinkIcon,
   FlaskConicalIcon,
   FolderOpenIcon,
+  GaugeIcon,
   GlobeIcon,
   KeyboardIcon,
   LockIcon,
   RadioTowerIcon,
+  RefreshCwIcon,
   ScaleIcon,
   SearchIcon,
   ShieldAlertIcon,
@@ -32,13 +34,15 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUserProfile } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import type { NoiseProfile, NoiseSnapshot, Settings } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 import { UpdateCard } from "./_components/update-card";
 
@@ -136,6 +140,10 @@ export default function SystemSettingsPage() {
   const canManageSettings = auth.hasPermission("settings:manage", currentUser);
   const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
+  const [noiseProfile, setNoiseProfile] = React.useState<NoiseProfile>("off");
+  const [savingNoise, setSavingNoise] = React.useState(false);
+  const [noiseSnapshot, setNoiseSnapshot] = React.useState<NoiseSnapshot | null>(null);
+  const [loadingNoise, setLoadingNoise] = React.useState(false);
   const [llmRecord, setLlmRecord] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
   const [backend, setBackend] = React.useState("ddgs");
@@ -164,6 +172,7 @@ export default function SystemSettingsPage() {
   const apply = React.useCallback((s: Settings) => {
     setTrafficCapture(!!s.traffic_capture);
     setAgentTrafficBinding(!!s.agent_traffic_binding);
+    setNoiseProfile(s.noise_profile ?? "off");
     setLlmRecord(!!s.llm_record);
     setWebSearch(!!s.web_search_enabled);
     setBackend(s.web_search_backend || "ddgs");
@@ -179,13 +188,46 @@ export default function SystemSettingsPage() {
     setUpdateRepo(s.update_repo ?? "feelmypain/sentry");
   }, []);
 
+  const loadNoiseStats = React.useCallback(async () => {
+    setLoadingNoise(true);
+    try {
+      const snap = await api.noiseStats();
+      setNoiseSnapshot(snap);
+      if (snap?.profile) setNoiseProfile(snap.profile);
+    } catch {
+      // Keep the last successful snapshot on transient failures.
+    } finally {
+      setLoadingNoise(false);
+    }
+  }, []);
+
   React.useEffect(() => {
     void api
       .settings()
       .then(apply)
       .catch(() => undefined)
       .finally(() => setLoaded(true));
-  }, [apply]);
+    void loadNoiseStats();
+  }, [apply, loadNoiseStats]);
+
+  const changeNoiseProfile = (next: NoiseProfile) => {
+    if (!canManageSettings || next === noiseProfile) return;
+    const prev = noiseProfile;
+    setNoiseProfile(next);
+    setSavingNoise(true);
+    void api
+      .setSettings({ noise_profile: next })
+      .then((s) => {
+        apply(s);
+        toast.success("Saved target noise profile");
+        void loadNoiseStats();
+      })
+      .catch((e) => {
+        setNoiseProfile(prev);
+        toast.error(`Save failed: ${(e as Error).message}`);
+      })
+      .finally(() => setSavingNoise(false));
+  };
 
   const settingsLocked = !loaded || !canManageSettings;
 
@@ -478,6 +520,137 @@ export default function SystemSettingsPage() {
 
           <Card>
             <CardHeader>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-1">
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <GaugeIcon className="size-4" />
+                    Target noise
+                  </CardTitle>
+                  <CardDescription>
+                    Pace, bound concurrency, and add jitter to outbound target HTTP requests.
+                  </CardDescription>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void loadNoiseStats()}
+                  disabled={loadingNoise}
+                >
+                  <RefreshCwIcon className={cn("size-3.5", loadingNoise && "animate-spin")} />
+                  Refresh
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-4">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                <div className="grid gap-0.5">
+                  <Label htmlFor="noise-profile" className="text-sm">
+                    Governor profile
+                  </Label>
+                  <p className="text-muted-foreground text-xs">
+                    Applies per-host pacing, concurrency limits, and 429/503 backoff across agents.
+                  </p>
+                </div>
+                <Select
+                  value={noiseProfile}
+                  disabled={settingsLocked || savingNoise}
+                  onValueChange={(v) => changeNoiseProfile(v as NoiseProfile)}
+                >
+                  <SelectTrigger id="noise-profile" className="w-full sm:w-56">
+                    <SelectValue placeholder="Select profile" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="off">Off (passthrough)</SelectItem>
+                    <SelectItem value="quiet">Quiet</SelectItem>
+                    <SelectItem value="balanced">Balanced</SelectItem>
+                    <SelectItem value="aggressive">Aggressive</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              {noiseProfile !== "off" && noiseSnapshot?.limits && (
+                <>
+                  <Separator />
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
+                      <div className="text-muted-foreground text-xs">RPS / host</div>
+                      <div className="mt-1 font-mono font-medium text-sm tabular-nums">
+                        {noiseSnapshot.limits.rps_per_host}/s
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
+                      <div className="text-muted-foreground text-xs">Per-host concurrency</div>
+                      <div className="mt-1 font-mono font-medium text-sm tabular-nums">
+                        {noiseSnapshot.limits.max_in_flight_per_host}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
+                      <div className="text-muted-foreground text-xs">Global concurrency</div>
+                      <div className="mt-1 font-mono font-medium text-sm tabular-nums">
+                        {noiseSnapshot.limits.max_in_flight_global}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
+                      <div className="text-muted-foreground text-xs">Jitter</div>
+                      <div className="mt-1 font-mono font-medium text-sm tabular-nums">
+                        {noiseSnapshot.limits.jitter_min_ms}–{noiseSnapshot.limits.jitter_max_ms} ms
+                      </div>
+                    </div>
+                  </div>
+                  {noiseSnapshot.user_agent && (
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <span className="shrink-0">User-Agent:</span>
+                      <code className="truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                        {noiseSnapshot.user_agent}
+                      </code>
+                    </div>
+                  )}
+                </>
+              )}
+
+              <Separator />
+
+              <div className="overflow-x-auto rounded-lg border">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Host</TableHead>
+                      <TableHead className="w-24 text-right">Requests</TableHead>
+                      <TableHead className="w-20 text-right">Paced</TableHead>
+                      <TableHead className="w-24 text-right">Cache hits</TableHead>
+                      <TableHead className="w-24 text-right">Backoffs</TableHead>
+                      <TableHead className="w-24 text-right">In-flight</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {(noiseSnapshot?.hosts ?? []).map((h) => (
+                      <TableRow key={h.host}>
+                        <TableCell className="max-w-[14rem] truncate font-mono text-xs" title={h.host}>
+                          {h.host}
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs tabular-nums">{h.requests}</TableCell>
+                        <TableCell className="text-right font-mono text-xs tabular-nums">{h.paced}</TableCell>
+                        <TableCell className="text-right font-mono text-xs tabular-nums">{h.cache_hits}</TableCell>
+                        <TableCell className="text-right font-mono text-xs tabular-nums">{h.backoffs}</TableCell>
+                        <TableCell className="text-right font-mono text-xs tabular-nums">{h.in_flight}</TableCell>
+                      </TableRow>
+                    ))}
+                    {(noiseSnapshot?.hosts ?? []).length === 0 && (
+                      <TableRow>
+                        <TableCell colSpan={6} className="py-6 text-center text-muted-foreground text-xs">
+                          No target host counters recorded yet.
+                        </TableCell>
+                      </TableRow>
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
                 <SearchIcon className="size-4" />
                 Web search
@@ -545,7 +718,9 @@ export default function SystemSettingsPage() {
                         <Input
                           id="brave-key"
                           type="password"
-                          autoComplete="off"
+                          autoComplete="new-password"
+                          data-1p-ignore="true"
+                          data-lpignore="true"
                           placeholder={braveKeySet ? "Leave empty to keep saved key" : "Enter Brave API key"}
                           value={braveKeyInput}
                           disabled={settingsLocked || savingKey}
@@ -583,7 +758,9 @@ export default function SystemSettingsPage() {
                         <Input
                           id="tavily-key"
                           type="password"
-                          autoComplete="off"
+                          autoComplete="new-password"
+                          data-1p-ignore="true"
+                          data-lpignore="true"
                           placeholder={tavilyKeySet ? "Leave empty to keep saved key" : "Enter Tavily API key (tvly-…)"}
                           value={tavilyKeyInput}
                           disabled={settingsLocked || savingTavilyKey}
@@ -904,8 +1081,8 @@ export default function SystemSettingsPage() {
             <CardContent className="flex flex-col gap-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-muted-foreground text-xs leading-relaxed">
-                  Derived from ARTEX (AGPL-3.0). Includes methodology playbooks adapted from Strix (Apache-2.0) and UI
-                  components based on next-shadcn-admin-dashboard (MIT).
+                  Includes methodology playbooks adapted from Strix (Apache-2.0) and UI components based on
+                  next-shadcn-admin-dashboard (MIT).
                 </p>
                 <Button asChild variant="outline" size="sm" className="shrink-0">
                   <a href={APP_CONFIG.sourceUrl} target="_blank" rel="noreferrer">

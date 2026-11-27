@@ -7,12 +7,14 @@
 package enrich
 
 import (
+	"context"
 	"crypto/tls"
 	"html"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	"github.com/feelmypain/sentry/db"
+	"github.com/feelmypain/sentry/egress"
 
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
@@ -51,6 +54,8 @@ type Engine struct {
 	sweeping atomic.Bool
 	once     sync.Once
 	closed   chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 const (
@@ -78,12 +83,15 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		log.Printf("[enrich] dnsx initialization failed; DNS resolution disabled: %v", err)
 		resolv = nil
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
 		as:     as,
 		resolv: resolv,
 		client: buildClient(proxy),
 		jobs:   make(chan job, queueSize),
 		closed: make(chan struct{}),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 	for i := 0; i < workers; i++ {
 		go e.worker()
@@ -144,7 +152,12 @@ func (e *Engine) Close() {
 	if e == nil {
 		return
 	}
-	e.once.Do(func() { close(e.closed) })
+	e.once.Do(func() {
+		if e.cancel != nil {
+			e.cancel()
+		}
+		close(e.closed)
+	})
 }
 
 func (e *Engine) worker() {
@@ -263,12 +276,18 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	if host == "" {
 		return
 	}
-	req, err := http.NewRequest("GET", rawURL, nil)
+	ctx := e.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return
 	}
-	req.Header.Set("User-Agent", "sentry-enrich/1.0")
-	resp, err := e.client.Do(req)
+	if egress.CurrentProfile() == egress.ProfileOff || strings.TrimSpace(os.Getenv("SENTRY_TARGET_USER_AGENT")) == "" {
+		req.Header.Set("User-Agent", "sentry-enrich/1.0")
+	}
+	resp, err := egress.Do(ctx, e.client, req)
 	if err != nil {
 		return
 	}

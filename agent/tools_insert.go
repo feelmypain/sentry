@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"strconv"
@@ -120,6 +121,17 @@ type assetInputItem struct {
 	Params []map[string]any `json:"params"`
 }
 
+// insertAssetsRuleLoadFailure refuses the whole insert_assets call when
+// intercept rules cannot be loaded. The raw DB/driver error is logged internally
+// and never returned to the model.
+func insertAssetsRuleLoadFailure(err error) (actool.Result, bool) {
+	if err == nil {
+		return actool.Result{}, false
+	}
+	log.Printf("[insert_assets] intercept rules unavailable: %v", err)
+	return actool.Errorf("asset intercept rules are unavailable; insertion refused"), true
+}
+
 // insertAssets is the unified insert_assets agent tool.
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	return writeTool(
@@ -229,18 +241,29 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			var results []result
 			var errs []errEntry
 
-			// Asset-gate rules are loaded once; if the read fails, skip the check (do not block insertion).
 			// Block rules = global ∪ task-level block; allow rules = task-level allow.
-			blockRules, _ := t.as.ListAssetInterceptRules()
+			// Fail closed: any rule-load error refuses the whole call rather than
+			// evaluating an empty rule set.
+			blockRules, err := t.as.ListAssetInterceptRules()
+			if out, refused := insertAssetsRuleLoadFailure(err); refused {
+				return out, nil
+			}
 			var allowRules []db.AssetInterceptRule
 			if t.taskID > 0 {
-				if tb, ta, err := t.as.TaskInterceptRulesSplit(t.taskID); err == nil {
-					blockRules = append(blockRules, tb...)
-					allowRules = ta
+				tb, ta, err := t.as.TaskInterceptRulesSplit(t.taskID)
+				if out, refused := insertAssetsRuleLoadFailure(err); refused {
+					return out, nil
 				}
+				blockRules = append(blockRules, tb...)
+				allowRules = ta
 			}
 
 			for i, item := range a.Assets {
+				// Strip URL userinfo (user:pass@) before gate evaluation, persistence,
+				// error labels, and auto-scoping so credentials never land in asset URLs.
+				if item.URL != "" {
+					item.URL = stripURLUserinfo(item.URL)
+				}
 				// Asset gate: block first, then allow; a rejected asset is not inserted (skip Upsert and all downstream side effects).
 				domains, ips, urls := assetInterceptCandidates(item)
 				if d := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
@@ -651,6 +674,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// asset management (handlers guard nil store internally).
 		// add_company_scope is not given to the worker: defining a company's asset scope belongs to the planner/main/Auto; the worker only performs exploration.
 		t.insertAssets(), t.listAssets(),
+		// deterministic scanner output ingestion (nmap XML, nuclei JSONL, httpx JSONL, ffuf JSON).
+		t.ingestScanOutput(),
 		// Cross-work lookback: a worker can also reuse other works' observations to avoid duplicated effort.
 		// search_all_worker_traces: no need to know intent_id first, fetch matching steps globally by keyword;
 		// get_worker_trace: after pinning a specific work, list its steps / search in place / fetch full content.
@@ -680,6 +705,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.setConstraints(),
 		// asset management (handlers guard nil store internally)
 		t.insertAssets(), t.addCompanyScope(), t.listAssets(),
+		t.ingestScanOutput(),
 		t.addFinding(), t.recordFact(),
 		t.addTaskScope(),
 		// list_untested_assets: on demand, query untested assets within the task scope (type + pagination) and decide on retesting yourself.

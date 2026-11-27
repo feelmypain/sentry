@@ -3,24 +3,29 @@
 import * as React from "react";
 
 import {
+  AlertTriangleIcon,
   ArrowDownWideNarrowIcon,
   ArrowUpNarrowWideIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   EraserIcon,
   FilterXIcon,
   ListChecksIcon,
   Loader2Icon,
+  PlayIcon,
   RadioTowerIcon,
   RefreshCwIcon,
   SearchIcon,
   Trash2Icon,
+  UploadIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
 import { PageHeader } from "@/components/page-header";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -35,19 +40,22 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { SortableHead } from "@/components/ui/sortable-head";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { api } from "@/lib/api";
 import { fmtBytes, fmtDateTime } from "@/lib/format";
 import { useStoredSortPreference } from "@/lib/sort-preference";
-import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
+import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficReplayResponse, TrafficResp } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function statusTone(status: number) {
@@ -77,6 +85,106 @@ function requestWithHost(raw: string, exchange: TrafficExchange): string {
   const firstLineEnd = raw.indexOf(newline);
   if (firstLineEnd < 0) return `${raw}${newline}Host: ${host}`;
   return `${raw.slice(0, firstLineEnd + newline.length)}Host: ${host}${newline}${raw.slice(firstLineEnd + newline.length)}`;
+}
+
+interface ParsedReplayRequest {
+  method: string;
+  url: string;
+  headersText: string;
+  body: string;
+  hasBinary: boolean;
+}
+
+function hasBinaryBytes(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 0 || code === 0xfffd || (code < 0x09 && code !== 0x09) || (code > 0x0d && code < 0x20)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isBinaryContentType(contentType: string): boolean {
+  const lower = contentType.toLowerCase();
+  return (
+    lower.includes("application/octet-stream") ||
+    lower.includes("application/pdf") ||
+    lower.includes("application/zip") ||
+    lower.includes("application/gzip") ||
+    lower.startsWith("image/") ||
+    lower.startsWith("audio/") ||
+    lower.startsWith("video/")
+  );
+}
+
+function parseRawHttpRequest(raw: string, exchange: TrafficExchange): ParsedReplayRequest {
+  const normalized = raw.replaceAll("\r\n", "\n");
+  const sep = normalized.indexOf("\n\n");
+  const headBlock = sep >= 0 ? normalized.slice(0, sep) : normalized;
+  const body = sep >= 0 ? normalized.slice(sep + 2) : "";
+  const headLines = headBlock.split("\n");
+  const startMatch = /^([A-Z]+)\s+\S+\s+HTTP\/\S+/i.exec(headLines[0] ?? "");
+  const method = (startMatch?.[1] || exchange.method || "GET").toUpperCase();
+  const headerLines: string[] = [];
+  let contentType = "";
+  for (let i = 1; i < headLines.length; i++) {
+    const line = headLines[i];
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    if (!key) continue;
+    const lower = key.toLowerCase();
+    if (lower === "content-length") continue;
+    if (lower === "content-type") contentType = val;
+    headerLines.push(`${key}: ${val}`);
+  }
+  return {
+    method,
+    url: exchange.url,
+    headersText: headerLines.join("\n"),
+    body,
+    hasBinary: hasBinaryBytes(body) || isBinaryContentType(contentType),
+  };
+}
+
+function parseHeadersText(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rawLine of text.replaceAll("\r\n", "\n").split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+function flattenReplayHeaders(headers?: Record<string, string[] | string>): Array<[string, string]> {
+  if (!headers) return [];
+  const entries: Array<[string, string]> = [];
+  for (const [k, v] of Object.entries(headers)) {
+    if (Array.isArray(v)) {
+      for (const item of v) entries.push([k, item]);
+    } else if (typeof v === "string") {
+      entries.push([k, v]);
+    }
+  }
+  return entries;
+}
+
+function formatReplayRawResponse(resp: TrafficReplayResponse): string {
+  const statusLine = resp.status?.trim()
+    ? resp.status.startsWith("HTTP/")
+      ? resp.status
+      : `HTTP/1.1 ${resp.status}`
+    : `HTTP/1.1 ${resp.status_code}`;
+  const headerLines = flattenReplayHeaders(resp.headers).map(([k, v]) => `${k}: ${v}`);
+  const body = resp.body || (resp.body_base64 ? `[base64 payload: ${resp.body_base64.length} chars]` : "");
+  return [statusLine, ...headerLines, "", body].join("\n");
 }
 
 // Fixed method set (server filters exact-match); avoids deriving options from a
@@ -125,6 +233,23 @@ export default function TrafficPage() {
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
   const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
+  const [detailLoadError, setDetailLoadError] = React.useState(false);
+
+  const harInputRef = React.useRef<HTMLInputElement>(null);
+  const [importingHar, setImportingHar] = React.useState(false);
+  const [exportingHar, setExportingHar] = React.useState(false);
+
+  const [replayOpen, setReplayOpen] = React.useState(false);
+  const [replayMethod, setReplayMethod] = React.useState("GET");
+  const [replayUrl, setReplayUrl] = React.useState("");
+  const [replayHeadersText, setReplayHeadersText] = React.useState("");
+  const [replayBody, setReplayBody] = React.useState("");
+  const [replayFollowRedirects, setReplayFollowRedirects] = React.useState(false);
+  const [replayRecord, setReplayRecord] = React.useState(true);
+  const [replayBinaryWarn, setReplayBinaryWarn] = React.useState(false);
+  const [replaying, setReplaying] = React.useState(false);
+  const [replayError, setReplayError] = React.useState("");
+  const [replayResult, setReplayResult] = React.useState<TrafficReplayResponse | null>(null);
 
   const [hosts, setHosts] = React.useState<TrafficHost[]>([]); // target picker
   const [selectedHosts, setSelectedHosts] = React.useState<string[]>([]); // checked in picker
@@ -256,10 +381,12 @@ export default function TrafficPage() {
   React.useEffect(() => {
     if (!selected) {
       setDetail(null);
+      setDetailLoadError(false);
       return;
     }
     let alive = true;
     setDetailLoading(true);
+    setDetailLoadError(false);
     setDetail(null);
     api
       .trafficExchange(selected.id)
@@ -267,7 +394,10 @@ export default function TrafficPage() {
         if (alive) setDetail(d);
       })
       .catch(() => {
-        if (alive) setDetail({ req: "(failed to load message)", resp: "" });
+        if (alive) {
+          setDetailLoadError(true);
+          setDetail({ req: "(failed to load message)", resp: "" });
+        }
       })
       .finally(() => {
         if (alive) setDetailLoading(false);
@@ -276,6 +406,111 @@ export default function TrafficPage() {
       alive = false;
     };
   }, [selected]);
+
+  const handleHarImport = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setImportingHar(true);
+    try {
+      const text = await file.text();
+      const res = await api.importTrafficHAR(text);
+      const summary = `Imported ${res.imported}, skipped ${res.skipped}, failed ${res.failed}`;
+      if (res.failed > 0) {
+        toast.warning(summary, {
+          description: res.errors?.length ? res.errors.slice(0, 3).join("; ") : undefined,
+        });
+      } else {
+        toast.success(summary);
+      }
+      setPage(0);
+      setReloadTick((t) => t + 1);
+    } catch (e) {
+      toast.error(`HAR import failed: ${(e as Error).message}`);
+    } finally {
+      setImportingHar(false);
+    }
+  };
+
+  const handleHarExport = async () => {
+    if (exportingHar) return;
+    setExportingHar(true);
+    try {
+      await api.exportTrafficHAR(
+        selectedFlows.size > 0
+          ? { ids: [...selectedFlows] }
+          : {
+              host: hostQ,
+              method,
+              q: queryQ,
+              body: bodyQ,
+              path: pathQ,
+              status: statusFilter,
+              respMin: respMinQ,
+              respMax: respMaxQ,
+            },
+      );
+      toast.success("Exported sentry-traffic.har");
+    } catch (e) {
+      toast.error(`HAR export failed: ${(e as Error).message}`);
+    } finally {
+      setExportingHar(false);
+    }
+  };
+
+  const parsedReplaySeed = React.useMemo(() => {
+    if (!selected || !detail || detailLoadError) return null;
+    return parseRawHttpRequest(requestWithHost(detail.req ?? "", selected), selected);
+  }, [detail, detailLoadError, selected]);
+
+  const replayDisabledReason = React.useMemo(() => {
+    if (detailLoading) return "Waiting for captured request to load.";
+    if (!detail || detailLoadError || !parsedReplaySeed) return "Full request could not be loaded for replay.";
+    if (detail.truncated) return "Captured request body was truncated; full body is unavailable for replay.";
+    if (detail.binary && !parsedReplaySeed.body) return "Binary request body cannot be edited for replay.";
+    return "";
+  }, [detail, detailLoadError, detailLoading, parsedReplaySeed]);
+
+  const openReplay = () => {
+    if (!parsedReplaySeed || replayDisabledReason) return;
+    setReplayMethod(METHODS.includes(parsedReplaySeed.method) ? parsedReplaySeed.method : "GET");
+    setReplayUrl(parsedReplaySeed.url);
+    setReplayHeadersText(parsedReplaySeed.headersText);
+    setReplayBody(parsedReplaySeed.body);
+    setReplayFollowRedirects(false);
+    setReplayRecord(true);
+    setReplayBinaryWarn((detail?.binary ?? false) || parsedReplaySeed.hasBinary);
+    setReplayError("");
+    setReplayResult(null);
+    setReplayOpen(true);
+  };
+
+  const sendReplay = async () => {
+    if (replaying) return;
+    const url = replayUrl.trim();
+    if (!url) {
+      setReplayError("Target URL is required.");
+      return;
+    }
+    setReplaying(true);
+    setReplayError("");
+    try {
+      const resp = await api.replayTraffic({
+        method: replayMethod,
+        url,
+        headers: parseHeadersText(replayHeadersText),
+        body: replayBody,
+        follow_redirects: replayFollowRedirects,
+        record: replayRecord,
+      });
+      setReplayResult(resp);
+      if (resp.exchange_id) setReloadTick((t) => t + 1);
+    } catch (e) {
+      setReplayError((e as Error).message || "Replay request failed");
+    } finally {
+      setReplaying(false);
+    }
+  };
 
   // Toggle direction when re-clicking the active column, else sort the new column
   // newest/largest-first.
@@ -318,6 +553,31 @@ export default function TrafficPage() {
         }
         actions={
           <>
+            <input
+              ref={harInputRef}
+              type="file"
+              accept=".har,.json,application/json"
+              className="hidden"
+              onChange={(e) => void handleHarImport(e)}
+            />
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={importingHar}
+              onClick={() => harInputRef.current?.click()}
+            >
+              {importingHar ? <Loader2Icon className="size-3.5 animate-spin" /> : <UploadIcon className="size-3.5" />}
+              Import HAR
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={exportingHar || !traffic?.count}
+              onClick={() => void handleHarExport()}
+            >
+              {exportingHar ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
+              {selectedFlows.size > 0 ? `Export HAR (${selectedFlows.size})` : "Export HAR"}
+            </Button>
             <Button variant="outline" size="sm" onClick={() => setReloadTick((t) => t + 1)}>
               <RefreshCwIcon className="size-3.5" />
               Refresh
@@ -702,6 +962,29 @@ export default function TrafficPage() {
                     {selected.status}
                   </Badge>
                   <span className="ml-auto text-xs text-muted-foreground tabular-nums">{fmtDateTime(selected.ts)}</span>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className="inline-flex">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7"
+                          disabled={Boolean(replayDisabledReason)}
+                          onClick={openReplay}
+                        >
+                          <PlayIcon className="size-3.5" />
+                          Replay
+                        </Button>
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {replayDisabledReason ||
+                        (detail?.binary || parsedReplaySeed?.hasBinary
+                          ? "Replay request (binary payload detected)"
+                          : "Edit and replay this HTTP request")}
+                    </TooltipContent>
+                  </Tooltip>
                 </div>
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
@@ -736,6 +1019,176 @@ export default function TrafficPage() {
           )}
         </SheetContent>
       </Sheet>
+
+      <Dialog open={replayOpen} onOpenChange={setReplayOpen}>
+        <DialogContent className="flex max-h-[88vh] flex-col gap-4 sm:max-w-4xl">
+          <DialogHeader>
+            <DialogTitle>Replay HTTP request</DialogTitle>
+            <DialogDescription>
+              Modify method, URL, headers, or body and send through the server transport.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto pr-1">
+            {replayBinaryWarn && (
+              <Alert>
+                <AlertTriangleIcon className="size-4 text-amber-500" />
+                <AlertDescription className="text-xs">
+                  Request body appears binary or non-UTF-8. Editing it as text may alter raw bytes.
+                </AlertDescription>
+              </Alert>
+            )}
+
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Select value={replayMethod} onValueChange={setReplayMethod}>
+                <SelectTrigger className="w-full font-mono sm:w-32">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {METHODS.map((m) => (
+                    <SelectItem key={m} value={m} className="font-mono">
+                      {m}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Input
+                value={replayUrl}
+                onChange={(e) => setReplayUrl(e.target.value)}
+                placeholder="https://target.example/path"
+                className="flex-1 font-mono text-xs"
+              />
+              <Button type="button" onClick={() => void sendReplay()} disabled={replaying} className="shrink-0">
+                {replaying ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlayIcon className="size-3.5" />}
+                {replaying ? "Sending…" : "Send replay"}
+              </Button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 text-xs">
+              <label htmlFor="replay-follow-redirects" className="flex cursor-pointer items-center gap-2">
+                <Checkbox
+                  id="replay-follow-redirects"
+                  checked={replayFollowRedirects}
+                  onCheckedChange={(checked) => setReplayFollowRedirects(checked === true)}
+                />
+                <span>Follow redirects</span>
+              </label>
+              <label htmlFor="replay-record" className="flex cursor-pointer items-center gap-2">
+                <Checkbox
+                  id="replay-record"
+                  checked={replayRecord}
+                  onCheckedChange={(checked) => setReplayRecord(checked === true)}
+                />
+                <span>Record in traffic log</span>
+              </label>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="grid gap-1.5">
+                <Label htmlFor="replay-headers" className="text-xs text-muted-foreground">
+                  Headers (Name: Value, one per line)
+                </Label>
+                <Textarea
+                  id="replay-headers"
+                  value={replayHeadersText}
+                  onChange={(e) => setReplayHeadersText(e.target.value)}
+                  rows={8}
+                  spellCheck={false}
+                  placeholder="Accept: application/json"
+                  className="resize-y font-mono text-xs"
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="replay-body" className="text-xs text-muted-foreground">
+                  Body
+                </Label>
+                <Textarea
+                  id="replay-body"
+                  value={replayBody}
+                  onChange={(e) => setReplayBody(e.target.value)}
+                  rows={8}
+                  spellCheck={false}
+                  placeholder="(empty body)"
+                  className="resize-y font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            {replayError && (
+              <Alert variant="destructive">
+                <AlertDescription className="text-xs">{replayError}</AlertDescription>
+              </Alert>
+            )}
+
+            {replayResult && (
+              <div className="flex flex-col gap-3 rounded-lg border p-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <Badge variant="secondary" className={cn("font-mono tabular-nums", statusTone(replayResult.status_code))}>
+                    {replayResult.status || replayResult.status_code}
+                  </Badge>
+                  <Badge variant="outline" className="font-mono tabular-nums">
+                    {replayResult.duration_ms} ms
+                  </Badge>
+                  {replayResult.truncated && (
+                    <Badge variant="outline" className="border-amber-500/40 text-amber-600 dark:text-amber-400">
+                      Truncated
+                    </Badge>
+                  )}
+                  {replayResult.exchange_id && (
+                    <Badge variant="outline" className="font-mono">
+                      Recorded #{replayResult.exchange_id}
+                    </Badge>
+                  )}
+                  {replayResult.final_url && replayResult.final_url !== replayUrl.trim() && (
+                    <span className="truncate font-mono text-muted-foreground" title={replayResult.final_url}>
+                      → {replayResult.final_url}
+                    </span>
+                  )}
+                </div>
+
+                <Tabs defaultValue="raw" className="gap-2">
+                  <TabsList className="w-fit">
+                    <TabsTrigger value="raw">Response</TabsTrigger>
+                    <TabsTrigger value="headers">
+                      Headers ({flattenReplayHeaders(replayResult.headers).length})
+                    </TabsTrigger>
+                  </TabsList>
+                  <TabsContent value="raw" className="mt-0">
+                    <HttpCodeBlock raw={formatReplayRawResponse(replayResult)} />
+                  </TabsContent>
+                  <TabsContent value="headers" className="mt-0">
+                    <div className="max-h-60 overflow-auto rounded-md border">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead className="w-48">Header</TableHead>
+                            <TableHead>Value</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {flattenReplayHeaders(replayResult.headers).map(([k, v], idx) => (
+                            <TableRow key={`${k}-${idx}`}>
+                              <TableCell className="font-mono text-xs font-medium">{k}</TableCell>
+                              <TableCell className="break-all font-mono text-xs whitespace-normal">{v}</TableCell>
+                            </TableRow>
+                          ))}
+                          {flattenReplayHeaders(replayResult.headers).length === 0 && (
+                            <TableRow>
+                              <TableCell colSpan={2} className="py-4 text-center text-xs text-muted-foreground">
+                                No response headers returned.
+                              </TableCell>
+                            </TableRow>
+                          )}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </TabsContent>
+                </Tabs>
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog
         open={deleteMode !== null}

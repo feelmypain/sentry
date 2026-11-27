@@ -101,3 +101,45 @@ func TestCaptureEmptyWhenNoHTTPHappened(t *testing.T) {
 		t.Fatal("unused capture should be empty")
 	}
 }
+
+func TestCaptureCapsAttemptBodyAndPreservesLiveStream(t *testing.T) {
+	_, c := NewCapture(context.Background())
+	payload := strings.Repeat("a", maxCaptureAttemptBytes+8192)
+	body := c.TeeResponse(200, io.NopCloser(strings.NewReader(payload)))
+	got, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatalf("read live stream: %v", err)
+	}
+	if len(got) != len(payload) {
+		t.Fatalf("live stream truncated: got %d bytes, want %d", len(got), len(payload))
+	}
+	raw := c.RawResponse()
+	wantRaw := payload[:maxCaptureAttemptBytes] + captureTruncatedMarker
+	if raw != wantRaw {
+		t.Fatalf("RawResponse len=%d suffix=%q, want len=%d suffix=%q", len(raw), raw[max(0, len(raw)-32):], len(wantRaw), captureTruncatedMarker)
+	}
+	attempts := c.Attempts()
+	if len(attempts) != 1 || !attempts[0].Truncated || attempts[0].Body != wantRaw {
+		t.Fatalf("Attempts() = %d truncated=%v", len(attempts), attempts[0].Truncated)
+	}
+}
+
+func TestCaptureCapsAttemptCount(t *testing.T) {
+	_, c := NewCapture(context.Background())
+	for i := range maxCaptureAttempts + 4 {
+		msg := "attempt-body"
+		rc := c.TeeResponse(200+i, io.NopCloser(strings.NewReader(msg)))
+		got, err := io.ReadAll(rc)
+		if err != nil || string(got) != msg {
+			t.Fatalf("attempt %d live stream broken: %q, %v", i, got, err)
+		}
+		_ = rc.Close()
+	}
+	attempts := c.Attempts()
+	if len(attempts) != maxCaptureAttempts {
+		t.Fatalf("stored attempts = %d, want cap %d", len(attempts), maxCaptureAttempts)
+	}
+	if attempts[0].Status != 200 || attempts[maxCaptureAttempts-1].Status != 200+maxCaptureAttempts-1 {
+		t.Fatalf("unexpected stored attempt statuses: first=%d last=%d", attempts[0].Status, attempts[maxCaptureAttempts-1].Status)
+	}
+}

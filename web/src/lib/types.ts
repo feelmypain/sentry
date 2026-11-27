@@ -551,6 +551,8 @@ export type FindingStatus =
   | "duplicate"
   | "risk_accepted";
 
+export type ReportState = "none" | "submitted" | "accepted" | "rejected" | "duplicate";
+
 // FindingAsset is an asset bound to a finding (label already pre-rendered by the backend).
 export interface FindingAsset {
   id: string;
@@ -571,6 +573,7 @@ export interface Finding {
   name?: string; // vulnerability name; falls back to vulnclass when empty
   severity: Severity;
   status: FindingStatus;
+  report_state?: ReportState;
   summary: string;
   evidence: string;
   report?: string; // detailed report (Markdown); only returned by the detail endpoint, empty in lists
@@ -657,6 +660,7 @@ export interface FindingQuery {
   pageSize: number;
   severity?: "all" | Severity;
   status?: "all" | FindingStatus;
+  reportState?: "all" | ReportState;
   vulnclass?: string;
   task?: string; // task id; "all"/empty = don't filter by task
   query?: string;
@@ -985,6 +989,51 @@ export interface TrafficResp {
 export interface TrafficDetail {
   req: string;
   resp: string;
+  truncated?: boolean;
+  binary?: boolean;
+}
+
+export interface TrafficHARImportResult {
+  imported: number;
+  skipped: number;
+  failed: number;
+  errors?: string[];
+}
+
+export interface TrafficHARExportParams {
+  host?: string;
+  method?: string;
+  q?: string;
+  body?: string;
+  path?: string;
+  status?: string;
+  respMin?: string;
+  respMax?: string;
+  limit?: number;
+  ids?: string[];
+}
+
+export interface TrafficReplayRequest {
+  method: string;
+  url: string;
+  headers?: Record<string, string>;
+  body?: string;
+  body_base64?: string;
+  follow_redirects?: boolean;
+  timeout_seconds?: number;
+  record?: boolean;
+}
+
+export interface TrafficReplayResponse {
+  status_code: number;
+  status: string;
+  headers: Record<string, string[] | string>;
+  body: string;
+  body_base64?: string;
+  truncated?: boolean;
+  duration_ms: number;
+  final_url?: string;
+  exchange_id?: string;
 }
 
 // One distinct recorded host with its exchange count (target picker).
@@ -993,10 +1042,41 @@ export interface TrafficHost {
   count: number;
 }
 
+// ---- Target Noise Governor ----
+export type NoiseProfile = "off" | "quiet" | "balanced" | "aggressive";
+
+export interface NoiseProfileLimits {
+  profile?: NoiseProfile;
+  rps_per_host: number;
+  burst_per_host?: number;
+  max_in_flight_per_host: number;
+  max_in_flight_global: number;
+  jitter_min_ms: number;
+  jitter_max_ms: number;
+}
+
+export interface NoiseHostStats {
+  host: string;
+  requests: number;
+  paced: number;
+  cache_hits: number;
+  backoffs: number;
+  in_flight: number;
+  backoff_until?: string;
+}
+
+export interface NoiseSnapshot {
+  profile: NoiseProfile;
+  limits: NoiseProfileLimits;
+  user_agent?: string;
+  hosts: NoiseHostStats[];
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // Agent auto-binds traffic evidence, off by default; doesn't affect manual binding
+  noise_profile?: NoiseProfile;
   llm_record: boolean; // LLM recording toggle (off by default); when off, no LLM call is recorded
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
@@ -1112,10 +1192,12 @@ export interface NotificationDelivery {
 }
 
 // ---- LLM config ----
+export type LLMFormat = "anthropic" | "openai" | "openai-responses" | "ollama";
+
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses";
+  format: LLMFormat;
   base_url?: string;
   proxy?: string;
   model: string;
@@ -1455,7 +1537,15 @@ export interface AdminWorkspaceReadResp {
 // ---- Intercept Rules ----
 export type InterceptAction = "allow" | "deny" | "ask";
 export type InterceptMatchTarget = "tool_name" | "tool_input";
-export type InterceptMatchType = "string" | "regex";
+export type InterceptMatchType = "string" | "regex" | "argv";
+export type InterceptRiskLevel = "low" | "medium" | "high";
+
+export interface InterceptBatchDecisionResult {
+  updated?: number;
+  succeeded?: number;
+  failed?: number;
+  results?: { id: number; ok: boolean; error?: string }[];
+}
 
 export interface InterceptRule {
   id: number;
@@ -1519,6 +1609,8 @@ export interface InterceptPending {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   tool_input: Record<string, any>;
   status: "pending" | "allowed" | "denied" | "timeout";
+  risk_level?: InterceptRiskLevel;
+  suggested_argv_prefix?: string;
   reason: string; // rule message or the model's judgment reason (model judgments carry a [模型] prefix)
   decided_at?: string;
   created_at: string;

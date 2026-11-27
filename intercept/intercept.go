@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strconv"
 	"strings"
@@ -76,10 +77,58 @@ func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 	return f
 }
 
-// compiledRule is an InterceptRule with the regex pre-compiled (nil for string rules).
+// compiledRule is an InterceptRule with the regex pre-compiled (nil for non-regex
+// rules) and argv tokens pre-parsed (nil for non-argv rules). bad marks a deny or
+// ask rule whose pattern failed to compile: it matches every call as a deny
+// (fail-closed) rather than silently opening the gate.
 type compiledRule struct {
 	db.InterceptRule
-	re *regexp.Regexp
+	re   *regexp.Regexp
+	argv []string
+	bad  bool
+}
+
+// compileRule prepares one rule for matching. ok is false when a regex or argv
+// pattern fails to compile.
+func compileRule(r db.InterceptRule) (compiledRule, bool) {
+	cr := compiledRule{InterceptRule: r}
+	switch r.MatchType {
+	case "regex":
+		re, err := regexp.Compile(r.Pattern)
+		if err != nil {
+			return cr, false
+		}
+		cr.re = re
+	case "argv":
+		tokens, err := ParseArgvPattern(r.Pattern)
+		if err != nil {
+			return cr, false
+		}
+		cr.argv = tokens
+	}
+	return cr, true
+}
+
+func compileRules(rules []db.InterceptRule) []compiledRule {
+	out := make([]compiledRule, 0, len(rules))
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		cr, ok := compileRule(r)
+		if !ok {
+			if r.Action != "deny" && r.Action != "ask" {
+				continue // a broken allow rule permits nothing
+			}
+			// Fail closed: a deny or ask rule whose pattern cannot be evaluated
+			// blocks calls until fixed or disabled.
+			cr.bad = true
+			cr.Action = "deny"
+			cr.Message = "intercept rule [" + r.Name + "] has a pattern that does not compile; calls are blocked until the rule is fixed or disabled"
+		}
+		out = append(out, cr)
+	}
+	return out
 }
 
 // pendingManager tracks in-flight "ask" requests via per-request channels.
@@ -127,6 +176,7 @@ type Interceptor struct {
 	mu           sync.RWMutex
 	cached       []compiledRule  // sorted by priority DESC; nil means not loaded yet
 	enabledTools map[string]bool // nil means not loaded yet
+	loadFailed   bool            // last store read failed; error already logged
 	pending      *pendingManager
 	reviewer     Reviewer // nil = LLM fallback judge not wired
 }
@@ -163,48 +213,67 @@ func (i *Interceptor) Invalidate() {
 }
 
 func (i *Interceptor) loadLocked() error {
+	if i.db == nil {
+		return errors.New("intercept store is nil")
+	}
 	rules, err := i.db.ListInterceptRules()
+	var val string
+	var ok bool
+	if err == nil {
+		val, ok, err = i.db.GetSetting("intercept_enabled_tools")
+	}
 	if err != nil {
+		if !i.loadFailed {
+			i.loadFailed = true
+			log.Printf("[intercept] rule store cannot be read; failing closed until readable: %v", err)
+		}
 		return err
 	}
-	var out []compiledRule
-	for _, r := range rules {
-		if !r.Enabled {
-			continue
-		}
-		cr := compiledRule{InterceptRule: r}
-		if r.MatchType == "regex" {
-			re, err := regexp.Compile(r.Pattern)
-			if err != nil {
-				continue // skip rules with bad regex rather than crashing
-			}
-			cr.re = re
-		}
-		out = append(out, cr)
-	}
-	i.cached = out
-
-	// Load enabled-tools set from settings, falling back to hard-coded defaults.
-	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
-	if !ok {
-		m := make(map[string]bool, len(defaultEnabledTools))
-		for _, n := range defaultEnabledTools {
-			m[n] = true
-		}
-		i.enabledTools = m
-	} else {
-		var names []string
-		if json.Unmarshal([]byte(val), &names) != nil {
-			i.enabledTools = map[string]bool{}
-		} else {
-			m := make(map[string]bool, len(names))
-			for _, n := range names {
-				m[n] = true
-			}
-			i.enabledTools = m
-		}
-	}
+	i.loadFailed = false
+	i.cached = compileRules(rules)
+	i.enabledTools = enabledToolsFromSetting(val, ok)
 	return nil
+}
+
+func storeUnreadableDecision() Decision {
+	return Decision{
+		Action:  "deny",
+		Message: "intercept rules could not be loaded; call blocked until the rule store is readable again",
+	}
+}
+
+func enabledToolsFromSetting(val string, ok bool) map[string]bool {
+	defaults := make(map[string]bool, len(defaultEnabledTools))
+	for _, n := range defaultEnabledTools {
+		defaults[n] = true
+	}
+	if !ok {
+		return defaults
+	}
+	var names []string
+	if json.Unmarshal([]byte(val), &names) != nil {
+		// Keep defaults rather than silently disabling interception on corrupt JSON.
+		return defaults
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+// SetRulesForTest installs rules directly into the in-memory cache with the
+// default enabled tools for unit tests that do not require PostgreSQL.
+func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
+	tools := make(map[string]bool, len(defaultEnabledTools))
+	for _, n := range defaultEnabledTools {
+		tools[n] = true
+	}
+	i.mu.Lock()
+	i.cached = compileRules(rules)
+	i.enabledTools = tools
+	i.loadFailed = false
+	i.mu.Unlock()
 }
 
 func (i *Interceptor) rules() ([]compiledRule, error) {
@@ -242,7 +311,10 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.enabledTools == nil {
-		_ = i.loadLocked()
+		if err := i.loadLocked(); err != nil {
+			// Fail closed so the call enters Match and is denied.
+			return true
+		}
 	}
 	return i.enabledTools[name]
 }
@@ -504,10 +576,14 @@ func judgeActionLabel(action string) string {
 
 // Match evaluates the rule list (priority DESC) against a tool call.
 // Returns (Decision, true) for the first matching enabled rule, or
-// (Decision{}, false) if no rule matches.
+// (Decision{}, false) if no rule matches. Fails closed (returns deny) when
+// rules cannot be loaded from the store.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	rules, err := i.rules()
-	if err != nil || len(rules) == 0 {
+	if err != nil {
+		return storeUnreadableDecision(), true
+	}
+	if len(rules) == 0 {
 		return Decision{}, false
 	}
 	for _, r := range rules {
@@ -532,6 +608,24 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 }
 
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
+	if r.bad {
+		return true
+	}
+	if r.MatchType == "argv" {
+		if r.MatchTarget != "tool_input" {
+			return false
+		}
+		if r.Action == "allow" {
+			if CheckArgvAllow(r.argv) != nil {
+				return false
+			}
+			return argvRuleMatches(r.argv, toolName, input)
+		}
+		if r.Action == "deny" || r.Action == "ask" {
+			return argvCompoundMatches(r.argv, toolName, input)
+		}
+		return false
+	}
 	var subject string
 	switch r.MatchTarget {
 	case "tool_name":
@@ -565,6 +659,9 @@ func defaultMessage(action, name string) string {
 // error is swallowed so logging never changes the tool call's outcome. The pending list
 // (status='pending') is unaffected, so it still shows only asks awaiting a decision.
 func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string) {
+	if i.db == nil {
+		return
+	}
 	taskID, agentName := taskInfoFromCtx(ctx)
 	audit := auditFor(ctx, dec, input, status)
 	id, err := i.db.CreateDecidedIntercept(dec.RuleID, convID, taskID, agentName, toolName, input, status, dec.Message, audit)

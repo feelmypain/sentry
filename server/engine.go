@@ -586,6 +586,9 @@ type steerHooks struct {
 	limit int
 	// label looks like "worker-1 · #42"; used only for logging.
 	label string
+	// stopTracker observes the provider's stop_reason so provider refusals
+	// skip idle-turn nudging instead of retrying into another refusal.
+	stopTracker *agent.StopTracker
 }
 
 // Default number of nudges for idle turns (thinking only, no text and no tool calls). It matches the SDK's
@@ -656,6 +659,10 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	// inner already decided to hard-stop, or is injecting its own continue message → respect it, don't stack.
 	// limit<=0 = the user set "empty response retries" to -1, explicitly disabling this layer.
 	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
+		return prevent, blocking, msg
+	}
+	if h.stopTracker != nil && h.stopTracker.Refused() {
+		log.Printf("[work %s] provider refused turn (stop_reason=%s), skipping idle-turn nudge", h.label, h.stopTracker.LastReason())
 		return prevent, blocking, msg
 	}
 	n := h.nudges.Add(1)
@@ -1207,14 +1214,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	label := fmt.Sprintf("%s · #%d", name, iid)
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, taskEmit)
+	workCtx, stopTracker := agent.WithStopTracker(workCtx)
 	// nudges is deliberately created outside the model_error retry loop: the idle-turn nudge cap is a total for
 	// "this intent", and a retry round shouldn't reset the quota.
 	hooks := steerHooks{
-		inner:  t.Guard.Hooks(),
-		drain:  func() (string, bool) { return e.drainSteer(iid) },
-		nudges: &atomic.Int64{},
-		limit:  e.emptyTurnNudgeLimit(),
-		label:  label,
+		inner:       t.Guard.Hooks(),
+		drain:       func() (string, bool) { return e.drainSteer(iid) },
+		nudges:      &atomic.Int64{},
+		limit:       e.emptyTurnNudgeLimit(),
+		label:       label,
+		stopTracker: stopTracker,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)

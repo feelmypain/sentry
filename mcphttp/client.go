@@ -31,6 +31,10 @@ import (
 const protocolVersion = "2025-06-18"
 const legacySSEProtocolVersion = "2024-11-05"
 
+// maxMCPResponseBytes bounds remote JSON-RPC and SSE response payloads so an
+// untrusted MCP server cannot force unbounded memory allocation.
+const maxMCPResponseBytes = 8 << 20
+
 // ToolName mirrors mcp.ToolName so remote tools share the mcp__server__tool scheme.
 func ToolName(server, name string) string { return "mcp__" + server + "__" + name }
 
@@ -357,15 +361,18 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			var text string
+			var text strings.Builder
 			for _, blk := range res.Content {
-				text += blk.Text
+				text.WriteString(blk.Text)
+				if text.Len() > maxMCPResponseBytes {
+					break
+				}
 			}
 			// Consistent with built-in/custom tools: oversized output goes through Capture —
 			// truncated to the session's MaxOutputChars (default 30000); when ToolOutputDir
 			// is configured, the full output spills to disk, keeping only the head + a pointer,
 			// to avoid flooding the context with a large MCP result.
-			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(actool.Capture(tc, text))}, IsError: res.IsError}, nil
+			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(actool.Capture(tc, text.String()))}, IsError: res.IsError}, nil
 		},
 	})
 }
@@ -519,8 +526,21 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		return parseSSE(resp.Body, body.ID)
 	}
+	return decodeRPC(resp.Body)
+}
+
+// decodeRPC reads and decodes one JSON-RPC response while rejecting bodies
+// larger than maxMCPResponseBytes.
+func decodeRPC(r io.Reader) (*rpcResponse, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxMCPResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("mcp: read json response: %w", err)
+	}
+	if len(data) > maxMCPResponseBytes {
+		return nil, fmt.Errorf("mcp: json response exceeds %d bytes", maxMCPResponseBytes)
+	}
 	var out rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("mcp: decode json response: %w", err)
 	}
 	return &out, nil
@@ -602,7 +622,7 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 // response matching wantID (server-to-client requests/notifications are skipped).
 func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), maxMCPResponseBytes+64)
 	var dataBuf strings.Builder
 	flush := func() (*rpcResponse, bool) {
 		if dataBuf.Len() == 0 {
@@ -628,13 +648,20 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
-			dataBuf.WriteString(strings.TrimSpace(line[len("data:"):]))
+			chunk := strings.TrimSpace(line[len("data:"):])
+			if dataBuf.Len()+len(chunk) > maxMCPResponseBytes {
+				return nil, fmt.Errorf("mcp: sse payload exceeds %d bytes", maxMCPResponseBytes)
+			}
+			dataBuf.WriteString(chunk)
 		}
 	}
 	if resp, ok := flush(); ok {
 		return resp, nil
 	}
 	if err := sc.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return nil, fmt.Errorf("mcp: sse payload exceeds %d bytes", maxMCPResponseBytes)
+		}
 		return nil, err
 	}
 	return nil, fmt.Errorf("mcp: no matching response in event stream")

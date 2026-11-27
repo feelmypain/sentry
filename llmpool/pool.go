@@ -160,6 +160,27 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w: %v", ErrExhausted, lastErr)
 }
 
+// Record updates breaker health for a direct (non-pooled) call on profile id
+// using the same error classification as Pool.Stream / Pool.Complete:
+//   - err == nil or non-failover error (ctx cancel, bad prompt 4xx) → Pass(id)
+//   - failover-eligible error (quota/auth/model/rate-limit/5xx/network) → Trip(id, ...)
+func (r *Registry) Record(ctx context.Context, id int64, err error) {
+	if r == nil || id <= 0 {
+		return
+	}
+	if err == nil {
+		r.Pass(id)
+		return
+	}
+	if !shouldFailover(ctx, err) {
+		if ctx == nil || ctx.Err() == nil {
+			r.Pass(id)
+		}
+		return
+	}
+	r.Trip(id, trimErr(err), isHardFailure(err))
+}
+
 // order picks the members to try, in order: skip those in a cooling-off window
 // and those whose context window can't hold this request, then rotate within each
 // equal-priority group so same-priority profiles share the load. Never returns an

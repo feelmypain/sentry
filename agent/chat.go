@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,7 +86,7 @@ func chatWorkDirSpec(workDir string) string {
 // chatSystem renders the DB-managed prompt body for agentKey. Custom agents have
 // no per-key in-code default, so DefaultAssistantPrompt is the render fallback.
 func chatSystem(agentKey, dataDir, workDir string) string {
-	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir)
+	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir) + noiseProfileTail()
 }
 
 // chatVars carries the runtime variables a custom agent's prompt may reference.
@@ -95,6 +96,32 @@ func chatSystem(agentKey, dataDir, workDir string) string {
 type chatVars struct{ DataDir, Now string }
 
 type chatWorkDirKey struct{}
+
+const maxChatSessionID = 64
+
+// validChatSessionID enforces ^[A-Za-z0-9_-]{1,64}$ so joining
+// <workRoot>/sessions/<sessionID> can never escape the sessions directory.
+func validChatSessionID(id string) bool {
+	if id == "" || len(id) > maxChatSessionID {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func sessionDirInside(workDir, sessionWorkDir string) bool {
+	base := filepath.Clean(filepath.Join(workDir, "sessions"))
+	clean := filepath.Clean(sessionWorkDir)
+	sep := string(os.PathSeparator)
+	return strings.HasPrefix(clean, base+sep)
+}
 
 // WithChatWorkDir overrides the workspace root used by ChatAgent.Chat for this
 // request (e.g., confining non-owner accounts to data/users/<username>).
@@ -132,11 +159,18 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		ws.Enabled = false
 	}
 
+	if !validChatSessionID(sessionID) {
+		return "", fmt.Errorf("invalid session id %q", sessionID)
+	}
+
 	// Per-session working directory: <workRoot>/sessions/<sessionID>/
 	// Isolates file writes across conversations (and across user workspaces when
 	// WithChatWorkDir is set), mirroring how workers use i<intentID>/.
 	workRoot := chatWorkDirFrom(ctx, c.workDir)
 	sessionWorkDir := filepath.Join(workRoot, "sessions", sessionID)
+	if !sessionDirInside(workRoot, sessionWorkDir) {
+		return "", fmt.Errorf("invalid session id %q", sessionID)
+	}
 	_ = os.MkdirAll(sessionWorkDir, 0o755)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 

@@ -2,14 +2,18 @@ package server
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"sync"
 
 	"github.com/feelmypain/sentry/agent"
 	"github.com/feelmypain/sentry/db"
+	"github.com/feelmypain/sentry/egress"
 	"github.com/feelmypain/sentry/llmpool"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -26,8 +30,16 @@ type Server struct {
 	engine *Engine
 	ctx    context.Context
 
-	skillDir string // root directory for skill subdirectories
-	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	skillDir     string // root directory for skill subdirectories
+	jwtKey       []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	scrubSecrets bool   // drop startup secret env vars once read (binary only)
+	readyPG      readyCache
+
+	// Test-only seams for pgListModels SSRF checks (zero/nil in production).
+	allowLoopbackModels bool
+	modelLookupIP       func(ctx context.Context, host string) ([]netip.Addr, error)
+	modelDialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
+	modelRootCAs        *x509.CertPool
 
 	// Short-TTL (5s) cache of live app_users rows for auth & per-user LLM lookup.
 	userCacheMu sync.RWMutex
@@ -45,11 +57,12 @@ type Server struct {
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
 	// installed by applyLLM. Task routers use it after an explicit chain is cleared.
-	llmProv   llm.Provider
-	llmDirect llm.Provider // concrete global provider, before any failover pool
-	llmCfg    agent.Config // current LLM config (key not exposed)
-	llmOn     bool
-	llmProf   string // active LLM profile name (for llmrec tagging)
+	llmProv            llm.Provider
+	llmDirect          llm.Provider // concrete global provider, before any failover pool
+	llmCfg             agent.Config // current LLM config (key not exposed)
+	llmHealthProfileID int64        // llm_profiles.id backing llmProv (0 when from env)
+	llmOn              bool
+	llmProf            string // active LLM profile name (for llmrec tagging)
 
 	// chatBusy guards the per-task main-agent run: the chat handler launches the
 	// agent on the server's background ctx (not the request ctx) and returns
@@ -142,7 +155,7 @@ func (s *Server) getLoginLimiter() *loginLimiter {
 	return s.loginLimiter
 }
 
-func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
+func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string, opts ...Option) *Server {
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
@@ -156,6 +169,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	s.initSideQuestions()
 	// Evict per-task agent bundles and planner/compactor state whenever a task stops.
 	s.engine.SetOnStopTask(func(taskID string, expID int64) {
@@ -246,10 +264,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// Vulnerability IM push delivery engine. Runs alongside the Scheduler but independently: push needs near-real-time latency (3s),
 		// unlike the business cadence of triggers, and failures stay isolated — a stuck push must not affect agent triggers.
 		go newNotifier(s).Run(s.ctx)
-		// Fill the tool cache for any enabled MCP that has none yet (notably the
-		// seeded browser MCP on first run). Async so it never blocks startup.
-		go s.discoverEmptyMCPsOnStartup()
 		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
+		if err := egress.SetProfile(startupNoiseProfile(m.pg)); err != nil {
+			log.Printf("[egress] apply startup noise profile: %v", err)
+		}
 	}
 	// precedence: persisted DB config > env.
 	if cfg, ok := s.loadLLMConfig(); ok {
@@ -266,6 +284,17 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 	} else {
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
+	}
+	// Startup env readers (NewManager for SENTRY_PG_DSN, agent.FromEnv for LLM
+	// keys/proxy) have now completed. Scrub secret env vars before spawning
+	// MCP stdio subprocesses or restoring worker loops that execute shells.
+	if s.scrubSecrets {
+		ScrubSecretEnv()
+	}
+	if m.pg != nil {
+		// Fill the tool cache for any enabled MCP that has none yet (notably the
+		// seeded browser MCP on first run). Async so it never blocks startup.
+		go s.discoverEmptyMCPsOnStartup()
 	}
 	s.restoreTaskRuntimes()
 	go s.reconcileConcurrency()
@@ -353,6 +382,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/admin/audit", s.requirePerm(db.PermUsersManage, s.adminAuditLogs))
 
 	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/ready", s.ready)
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/logs", s.requirePerm(db.PermLogsView, s.getLogs))
 	mux.HandleFunc("GET /api/logs/history", s.requirePerm(db.PermLogsView, s.getLogsHistory))
@@ -455,6 +485,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/asset-tree", s.findingAssetTree)
 	mux.HandleFunc("GET /api/exploration/findings/stats", s.findingStats)
 	mux.HandleFunc("GET /api/exploration/findings/export", s.findingsExport)
+	mux.HandleFunc("POST /api/findings/bulk-status", s.requirePerm(db.PermFindingsManage, s.bulkUpdateFindingsStatus))
 	s.registerFindingTraffic(mux)
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
@@ -487,6 +518,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/traffic/all", s.ownerOnly(s.deleteAllTraffic))
 	mux.HandleFunc("GET /api/traffic/exchange", s.requirePerm(db.PermTrafficView, s.getTrafficExchange))
 	mux.HandleFunc("GET /api/traffic/blob", s.requirePerm(db.PermTrafficView, s.getTrafficBlob))
+	mux.HandleFunc("POST /api/traffic/import/har", s.requirePerm(db.PermTrafficView, s.importTrafficHAR))
+	mux.HandleFunc("GET /api/traffic/export/har", s.requirePerm(db.PermTrafficView, s.exportTrafficHAR))
+	mux.HandleFunc("POST /api/traffic/replay", s.requirePerm(db.PermTrafficView, s.replayTraffic))
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // call counts aggregated by tool
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
@@ -496,6 +530,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.requirePerm(db.PermSettingsManage, s.putSettings))
+	mux.HandleFunc("GET /api/settings/noise", s.noiseStatus)
 	// Vulnerability IM push. Channels are "multi-instance, each with its own filter rules" resources, so they get their own
 	// REST endpoints instead of being stuffed into the flat /api/settings key-value store.
 	mux.HandleFunc("GET /api/notify/meta", s.notifyMeta)
@@ -619,6 +654,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/pending", s.interceptListPending)
 	mux.HandleFunc("GET /api/intercept/pending/{id}", s.interceptGetOne)
 	mux.HandleFunc("POST /api/intercept/pending/{id}/decide", s.requirePerm(db.PermGuardrailsManage, s.interceptDecide))
+	mux.HandleFunc("POST /api/intercept/approvals/batch", s.requirePerm(db.PermGuardrailsManage, s.interceptBatchDecide))
 	mux.HandleFunc("GET /api/intercept/history", s.interceptHistory)
 	mux.HandleFunc("GET /api/intercept/history/{id}", s.interceptDetail)
 	mux.HandleFunc("GET /api/intercept/history/{id}/execution", s.interceptExecution)
@@ -636,7 +672,17 @@ func (s *Server) Handler() http.Handler {
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
-	return root
+	return securityHeaders(limitRequestBody(root))
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {

@@ -6,6 +6,7 @@ package llmrec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 	"log"
 	"strings"
@@ -16,8 +17,14 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
+// errStreamAbandoned marks a stream whose consumer stopped reading before
+// message_stop while its context was still live. The call did not complete,
+// so llm_usage is recorded with status "error".
+var errStreamAbandoned = errors.New("llmrec: consumer stopped reading before message_stop")
+
 type taskIDContextKey struct{}
 type workerContextKey struct{}
+type stopSinkContextKey struct{}
 
 // WithTaskID attaches the owning task registry id to an LLM call. Session ids
 // are based on exploration ids, which are not interchangeable with task ids.
@@ -60,6 +67,24 @@ func workerFrom(ctx context.Context) string {
 	return strings.TrimSpace(worker)
 }
 
+// WithStopSink attaches a callback that receives the stop/finish reason of
+// every call made under ctx that completes normally (once per call).
+func WithStopSink(ctx context.Context, fn func(stopReason string)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, stopSinkContextKey{}, fn)
+}
+
+func reportStop(ctx context.Context, stopReason string) {
+	if ctx == nil {
+		return
+	}
+	if sink, _ := ctx.Value(stopSinkContextKey{}).(func(string)); sink != nil {
+		sink(stopReason)
+	}
+}
+
 // Recorder wraps an llm.Provider and records every completion call.
 type Recorder struct {
 	inner llm.Provider
@@ -74,6 +99,7 @@ type Recorder struct {
 	thinkingType    string
 	reasoningEffort string
 	enabled         func() bool // reports whether recording is currently on; nil = always record
+	onUsage         func(status string, usage llm.Usage)
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -156,6 +182,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			usage       llm.Usage
 			stopReason  string
 			streamErr   error
+			complete    bool // message_stop observed
 		)
 
 		finished := false
@@ -175,7 +202,18 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
 			}
 		}
-		defer func() { finish(ctx.Err()) }()
+		defer func() {
+			if !finished {
+				switch {
+				case ctx.Err() != nil:
+					finish(ctx.Err())
+				case !complete:
+					finish(errStreamAbandoned)
+				default:
+					finish(nil)
+				}
+			}
+		}()
 
 		for ev, err := range r.inner.Stream(ctx, req) {
 			if err != nil {
@@ -208,13 +246,32 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 					stopReason = ev.StopReason
 				}
 				usage.Add(ev.Usage)
+			case llm.SEMessageStop:
+				if ev.StopReason != "" {
+					stopReason = ev.StopReason
+				}
+				complete = true
 			}
 			if !yield(ev, err) {
+				// Consumer exited early. Only mark "ok" if message_stop arrived
+				// and ctx is still live.
+				switch {
+				case ctx.Err() != nil:
+					finish(ctx.Err())
+				case !complete:
+					finish(errStreamAbandoned)
+				default:
+					reportStop(ctx, stopReason)
+					finish(nil)
+				}
 				return
 			}
 		}
 
 		// Stream completed normally.
+		if streamErr == nil {
+			reportStop(ctx, stopReason)
+		}
 		finish(streamErr)
 	}
 }
@@ -246,6 +303,8 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	status := "ok"
 	if err != nil {
 		status = "error"
+	} else {
+		reportStop(ctx, stopReason)
 	}
 	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
 	if recordBodies {
@@ -267,11 +326,14 @@ func thinkingText(msg llm.Message) string {
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
 func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
-	if r.pg == nil {
-		return
-	}
 	if r.model == "" && usage.InputTokens == 0 && usage.OutputTokens == 0 &&
 		usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
+		return
+	}
+	if r.onUsage != nil {
+		r.onUsage(status, usage)
+	}
+	if r.pg == nil {
 		return
 	}
 	err := r.pg.InsertLLMUsage(&db.LLMUsage{

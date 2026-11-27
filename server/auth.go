@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -631,16 +632,75 @@ func (s *Server) authenticateRequest(r *http.Request) (*http.Request, int, strin
 	return attach(user, role, perms, nil, 0), 0, ""
 }
 
+// cookieAuthenticated reports whether extractToken takes the session from the
+// sentry_token cookie (automatically attached by browsers across origins) rather
+// than an explicit Authorization: Bearer header.
+func cookieAuthenticated(r *http.Request) bool {
+	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		return false
+	}
+	c, err := r.Cookie("sentry_token")
+	return err == nil && c.Value != ""
+}
+
+// sameOrigin reports whether the browser declares that the request originates
+// from this server's own origin: Sec-Fetch-Site: same-origin, or Origin matching
+// the request's scheme, host, and port. Requests carrying neither header are
+// treated as cross-origin for cookie-authenticated mutations.
+func sameOrigin(r *http.Request) bool {
+	if r.Header.Get("Sec-Fetch-Site") == "same-origin" {
+		return true
+	}
+	o, err := url.Parse(r.Header.Get("Origin"))
+	if err != nil || o.Host == "" {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto == "https" || proto == "http" {
+		scheme = proto
+	}
+	return strings.EqualFold(o.Scheme, scheme) && hostWithPort(o.Host, scheme) == hostWithPort(r.Host, scheme)
+}
+
+func hostWithPort(host, scheme string) string {
+	u := url.URL{Host: host}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if strings.EqualFold(scheme, "https") {
+			port = "443"
+		}
+	}
+	return strings.ToLower(u.Hostname()) + ":" + port
+}
+
+func csrfBlocked(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return cookieAuthenticated(r) && !sameOrigin(r)
+	default:
+		return false
+	}
+}
+
+const errCSRFBlocked = "cross-origin request refused: cookie-authenticated mutations require a same-origin request or Authorization: Bearer token"
+
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
+		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" || p == "/api/ready" {
 			h.ServeHTTP(w, r)
 			return
 		}
 		authed, code, msg := s.authenticateRequest(r)
 		if code != 0 {
 			writeErr(w, code, msg)
+			return
+		}
+		if csrfBlocked(r) {
+			writeErr(w, http.StatusForbidden, errCSRFBlocked)
 			return
 		}
 		if !s.taskOwnerAllows(authed) {
@@ -754,6 +814,10 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 // live account token (this route is under /api/auth/* which requireAuth exempts, so
 // authenticateRequest runs here) AND the current password.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
+	if csrfBlocked(r) {
+		writeErr(w, http.StatusForbidden, errCSRFBlocked)
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -764,6 +828,17 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caller := usernameFrom(authed)
+	ip := clientIP(r)
+	limiter := s.getLoginLimiter()
+	if allowed, retryAfter := limiter.allow(ip, caller); !allowed {
+		secs := int(math.Ceil(retryAfter.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("too many failed password attempts, try again in %ds", secs))
+		return
+	}
 	var req struct {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
@@ -790,9 +865,11 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
+		limiter.recordFailure(ip, caller)
 		writeErr(w, 401, "current password is incorrect")
 		return
 	}
+	limiter.recordSuccess(ip, caller)
 	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "failed to hash password")
@@ -920,6 +997,10 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/auth/users — creates an account. Requires users:manage permission (or owner).
 func (s *Server) authCreateUser(w http.ResponseWriter, r *http.Request) {
+	if csrfBlocked(r) {
+		writeErr(w, http.StatusForbidden, errCSRFBlocked)
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return

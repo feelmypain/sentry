@@ -151,6 +151,9 @@ type PageQuery struct {
 	Order   string // asc | desc (default desc)
 }
 
+// ListFilter aliases PageQuery for callers filtering traffic lists and HAR exports.
+type ListFilter = PageQuery
+
 // HostCount is one distinct recorded host plus its exchange count.
 type HostCount struct {
 	Host  string `json:"host"`
@@ -194,9 +197,9 @@ type Traffic struct {
 	closeOnce sync.Once
 	isClosed  atomic.Bool
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
-	// reason; connections to them are tunneled transparently (fail-open) so the
-	// request still reaches the target — unrecorded — instead of being killed.
-	pass sync.Map // hostname(string) -> struct{}
+	// reason; connections to them are tunneled transparently (fail-open) until the
+	// expiry timestamp so transient TLS/protocol failures recover automatically.
+	pass sync.Map // hostname(string) -> time.Time
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
@@ -264,8 +267,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		_, tunnel := t.pass.Load(hostOnly(req.Host))
-		return !tunnel
+		return !t.tunneling(hostOnly(req.Host))
 	})
 	p.AddAddon(&sink{t: t})
 	t.proxy = p

@@ -248,8 +248,89 @@ func wsRelInBase(base, abs string) string {
 	return filepath.ToSlash(rel)
 }
 
+// workspaceDeniedPrefixes are platform-internal subtrees under the data root
+// that the workspace file manager must not expose. traffic/_ca holds the
+// capture proxy CA private key; traffic/_index holds the SQLite exchange index;
+// traffic/_blobs holds captured bodies referenced by hash.
+var workspaceDeniedPrefixes = []string{"traffic/_ca", "traffic/_index", "traffic/_blobs"}
+
+// workspaceDeniedFilenames blocks direct access to capture CA key/cert or
+// traffic SQLite database files even if relocated inside the data directory.
+func workspacePathDenied(realRoot, realPath string) bool {
+	rel, err := filepath.Rel(realRoot, realPath)
+	if err != nil {
+		return true // fail closed
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
+		return true // outside the root: fail closed
+	}
+	segs := strings.Split(rel, "/")
+	for i, seg := range segs {
+		segs[i] = strings.ToLower(strings.TrimRight(seg, ". "))
+	}
+	norm := strings.Join(segs, "/")
+	for _, prefix := range workspaceDeniedPrefixes {
+		if norm == prefix || strings.HasPrefix(norm, prefix+"/") {
+			return true
+		}
+	}
+	last := segs[len(segs)-1]
+	if last == "ca.key" || last == "ca.crt" || last == "jwt.key" ||
+		last == "traffic.db" || strings.HasPrefix(last, "traffic.db-") {
+		return true
+	}
+	return false
+}
+
+// workspaceHoldsDenied reports whether a platform-internal subtree lies beneath
+// path so removing path would remove it too.
+func workspaceHoldsDenied(realRoot, path string) bool {
+	rel, err := filepath.Rel(realRoot, path)
+	if err != nil {
+		return true // fail closed
+	}
+	segs := strings.Split(filepath.ToSlash(rel), "/")
+	for i, seg := range segs {
+		segs[i] = strings.ToLower(strings.TrimRight(seg, ". "))
+	}
+	norm := strings.Join(segs, "/")
+	for _, prefix := range workspaceDeniedPrefixes {
+		if norm == prefix || strings.HasPrefix(prefix, norm+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) wsDataRealRoot() string {
+	if s == nil || s.m == nil || s.m.dir == "" {
+		return ""
+	}
+	if rr, err := resolveRealRoot(s.m.dir); err == nil {
+		return rr
+	}
+	return filepath.Clean(s.m.dir)
+}
+
 func (s *Server) wsResolve(r *http.Request, rel string) (string, bool) {
-	return wsResolveInBase(s.wsBase(r), rel)
+	abs, ok := wsResolveInBase(s.wsBase(r), rel)
+	if !ok {
+		return "", false
+	}
+	realRoot := s.wsDataRealRoot()
+	if realRoot != "" {
+		realTarget := abs
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			realTarget = filepath.Clean(resolved)
+		} else if parentResolved, perr := filepath.EvalSymlinks(filepath.Dir(abs)); perr == nil {
+			realTarget = filepath.Clean(filepath.Join(parentResolved, filepath.Base(abs)))
+		}
+		if workspacePathDenied(realRoot, realTarget) {
+			return "", false
+		}
+	}
+	return abs, true
 }
 
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).
@@ -287,14 +368,19 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]wsEntry, 0, len(ents))
+	realRoot := s.wsDataRealRoot()
 	for _, e := range ents {
+		childAbs := filepath.Join(abs, e.Name())
+		if realRoot != "" && workspacePathDenied(realRoot, childAbs) {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
 		out = append(out, wsEntry{
 			Name:  e.Name(),
-			Path:  s.wsRel(r, filepath.Join(abs, e.Name())),
+			Path:  s.wsRel(r, childAbs),
 			Dir:   e.IsDir(),
 			Size:  info.Size(),
 			MTime: info.ModTime().UnixMilli(),
@@ -406,12 +492,22 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "cannot delete the workspace root directory")
 		return
 	}
+	if realRoot := s.wsDataRealRoot(); realRoot != "" {
+		realTarget := abs
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			realTarget = filepath.Clean(resolved)
+		}
+		if workspaceHoldsDenied(realRoot, realTarget) {
+			writeErr(w, 400, "cannot delete a directory that holds platform data (the capture CA, index, or blob store)")
+			return
+		}
+	}
 	if _, err := os.Stat(abs); err != nil {
 		writeErr(w, 404, "path does not exist")
 		return
 	}
 	if err := os.RemoveAll(abs); err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

@@ -32,9 +32,28 @@ type Capture struct {
 	attempts []*attempt
 }
 
+const (
+	// maxCaptureAttemptBytes caps how many bytes are mirrored per HTTP attempt.
+	// The live HTTP response stream delivered to the caller is never truncated.
+	maxCaptureAttemptBytes = 1 << 20 // 1 MiB
+	// maxCaptureAttempts caps how many HTTP attempts one Capture stores.
+	// Further attempts pass through directly without wrapping.
+	maxCaptureAttempts = 8
+
+	captureTruncatedMarker = "\n...[truncated]"
+)
+
 type attempt struct {
-	status int
-	body   strings.Builder
+	status    int
+	body      strings.Builder
+	truncated bool
+}
+
+func (a *attempt) text() string {
+	if !a.truncated {
+		return a.body.String()
+	}
+	return a.body.String() + captureTruncatedMarker
 }
 
 // NewCapture returns a context carrying a fresh Capture, plus the Capture itself.
@@ -74,8 +93,12 @@ func (c *Capture) TeeResponse(status int, rc io.ReadCloser) io.ReadCloser {
 	if c == nil || rc == nil {
 		return rc
 	}
-	a := &attempt{status: status}
 	c.mu.Lock()
+	if len(c.attempts) >= maxCaptureAttempts {
+		c.mu.Unlock()
+		return rc
+	}
+	a := &attempt{status: status}
 	c.attempts = append(c.attempts, a)
 	c.mu.Unlock()
 	return &teeBody{rc: rc, c: c, a: a}
@@ -105,12 +128,12 @@ func (c *Capture) RawResponse() string {
 	case 0:
 		return ""
 	case 1:
-		return c.attempts[0].body.String()
+		return c.attempts[0].text()
 	}
 	var b strings.Builder
 	for i, a := range c.attempts {
 		fmt.Fprintf(&b, "===== attempt %d/%d — HTTP %d =====\n", i+1, len(c.attempts), a.status)
-		body := a.body.String()
+		body := a.text()
 		b.WriteString(body)
 		if !strings.HasSuffix(body, "\n") {
 			b.WriteByte('\n')
@@ -121,8 +144,9 @@ func (c *Capture) RawResponse() string {
 
 // Attempt is one HTTP round trip's status code and response bytes.
 type Attempt struct {
-	Status int
-	Body   string
+	Status    int
+	Body      string
+	Truncated bool
 }
 
 // Attempts returns every round trip in order. Unlike RawResponse — which drops
@@ -136,7 +160,7 @@ func (c *Capture) Attempts() []Attempt {
 	defer c.mu.Unlock()
 	out := make([]Attempt, 0, len(c.attempts))
 	for _, a := range c.attempts {
-		out = append(out, Attempt{Status: a.status, Body: a.body.String()})
+		out = append(out, Attempt{Status: a.status, Body: a.text(), Truncated: a.truncated})
 	}
 	return out
 }
@@ -153,7 +177,17 @@ func (t *teeBody) Read(p []byte) (int, error) {
 	n, err := t.rc.Read(p)
 	if n > 0 {
 		t.c.mu.Lock()
-		t.a.body.Write(p[:n])
+		if !t.a.truncated {
+			remain := maxCaptureAttemptBytes - t.a.body.Len()
+			if n > remain {
+				if remain > 0 {
+					t.a.body.Write(p[:remain])
+				}
+				t.a.truncated = true
+			} else {
+				t.a.body.Write(p[:n])
+			}
+		}
 		t.c.mu.Unlock()
 	}
 	return n, err

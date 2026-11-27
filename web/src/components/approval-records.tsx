@@ -11,6 +11,7 @@ import {
   CopyIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
+  TerminalIcon,
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -19,6 +20,7 @@ import { TablePagination } from "@/components/table-pagination";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -34,6 +36,7 @@ import type {
   InterceptDetail,
   InterceptPending,
   InterceptReviewInput,
+  InterceptRiskLevel,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -105,6 +108,33 @@ function StatusBadge({ status }: { status: string }) {
   if (status === "denied") variant = "destructive";
   if (status === "pending") variant = "secondary";
   return <Badge variant={variant}>{labels[status] ?? status}</Badge>;
+}
+
+function RiskBadge({ level }: { level?: InterceptRiskLevel }) {
+  if (!level) return null;
+  if (level === "high") {
+    return <Badge variant="destructive">High</Badge>;
+  }
+  if (level === "medium") {
+    return (
+      <Badge variant="outline" className="border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-400">
+        Medium
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="secondary" className="text-muted-foreground">
+      Low
+    </Badge>
+  );
+}
+
+function canAllowPrefix(row: InterceptApprovalRow): boolean {
+  return (
+    row.status === "pending" &&
+    row.tool_name.toLowerCase() === "bash" &&
+    Boolean(row.suggested_argv_prefix?.trim())
+  );
 }
 
 function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; showReason?: boolean }) {
@@ -298,15 +328,39 @@ function ModelReviewContext({ input }: { input: InterceptReviewInput }) {
 }
 
 type Decide = (id: number, decision: "allowed" | "denied") => Promise<void>;
+type AllowPrefix = (row: InterceptApprovalRow) => Promise<void>;
 
-function DecisionActions({ row, busy, decide }: { row: InterceptApprovalRow; busy: boolean; decide: Decide }) {
+function DecisionActions({
+  row,
+  busy,
+  decide,
+  onAllowPrefix,
+}: {
+  row: InterceptApprovalRow;
+  busy: boolean;
+  decide: Decide;
+  onAllowPrefix?: AllowPrefix;
+}) {
   if (row.status !== "pending") return null;
+  const prefix = canAllowPrefix(row) ? row.suggested_argv_prefix?.trim() : "";
   return (
     <div className="flex flex-wrap gap-2">
       <Button size="sm" disabled={busy} onClick={() => void decide(row.id, "allowed")}>
         <CheckIcon data-icon="inline-start" />
         Allow
       </Button>
+      {prefix && onAllowPrefix ? (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          title={`Create argv allow rule for "${prefix}" and approve this request`}
+          onClick={() => void onAllowPrefix(row)}
+        >
+          <TerminalIcon data-icon="inline-start" />
+          Allow prefix <code className="ml-1 font-mono text-xs">{prefix}</code>
+        </Button>
+      ) : null}
       <Button size="sm" variant="destructive" disabled={busy} onClick={() => void decide(row.id, "denied")}>
         <XIcon data-icon="inline-start" />
         Deny
@@ -319,6 +373,7 @@ export function ApprovalDetail({
   row,
   busy,
   decide,
+  onAllowPrefix,
   revision,
   readOnly = false,
   defaultExpanded = false,
@@ -327,6 +382,7 @@ export function ApprovalDetail({
   row: InterceptApprovalRow;
   busy: boolean;
   decide: Decide;
+  onAllowPrefix?: AllowPrefix;
   revision: number;
   readOnly?: boolean;
   defaultExpanded?: boolean;
@@ -403,6 +459,7 @@ export function ApprovalDetail({
           </h3>
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge status={current.status} />
+            <RiskBadge level={current.risk_level} />
             <MatchCell row={current} showReason={false} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
@@ -434,7 +491,9 @@ export function ApprovalDetail({
               </>
             ) : null}
           </dl>
-          {!readOnly ? <DecisionActions row={current} busy={busy} decide={decide} /> : null}
+          {!readOnly ? (
+            <DecisionActions row={current} busy={busy} decide={decide} onAllowPrefix={onAllowPrefix} />
+          ) : null}
         </div>
       </div>
       {error ? (
@@ -584,18 +643,35 @@ function ApprovalTable({
   rows,
   busy,
   decide,
+  onAllowPrefix,
   revision,
   label,
+  selectable = false,
+  showRisk = false,
+  selectedIds,
+  onToggleSelected,
+  onToggleSelectedAll,
 }: {
   rows: InterceptApprovalRow[];
   busy: boolean;
   decide: Decide;
+  onAllowPrefix?: AllowPrefix;
   revision: number;
   label: string;
+  selectable?: boolean;
+  showRisk?: boolean;
+  selectedIds?: Set<number>;
+  onToggleSelected?: (id: number, checked: boolean) => void;
+  onToggleSelectedAll?: (ids: number[], checked: boolean) => void;
 }) {
   const [expanded, setExpanded] = React.useState<Set<number>>(() => new Set());
   const columns = React.useSyncExternalStore(subscribeColumns, visibleColumnCount, serverColumnCount);
+  const effectiveColumns = columns + (selectable ? 1 : 0) + (showRisk ? 1 : 0);
   const prefix = React.useId();
+  const rowIds = rows.map((r) => r.id);
+  const selectedCount = selectedIds ? rowIds.filter((id) => selectedIds.has(id)).length : 0;
+  const headerChecked: boolean | "indeterminate" =
+    rowIds.length > 0 && selectedCount === rowIds.length ? true : selectedCount > 0 ? "indeterminate" : false;
   function toggle(id: number) {
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -608,15 +684,25 @@ function ApprovalTable({
     <Table className="table-fixed" aria-label={label}>
       <TableHeader>
         <TableRow>
+          {selectable ? (
+            <TableHead className="w-10">
+              <Checkbox
+                aria-label="Select all pending approvals"
+                checked={headerChecked}
+                onCheckedChange={(checked) => onToggleSelectedAll?.(rowIds, checked === true)}
+              />
+            </TableHead>
+          ) : null}
           <TableHead className="w-10">
             <span className="sr-only">Expand details</span>
           </TableHead>
           <TableHead className="hidden w-14 sm:table-cell">#</TableHead>
           <TableHead className="w-28">Tool</TableHead>
+          {showRisk ? <TableHead className="w-24">Risk</TableHead> : null}
           <TableHead className="hidden md:table-cell">Source</TableHead>
           <TableHead className="hidden lg:table-cell">Matched rule</TableHead>
           <TableHead className="hidden xl:table-cell">Arguments</TableHead>
-          <TableHead className="w-24">Status</TableHead>
+          <TableHead className={showRisk ? "w-44" : "w-24"}>{showRisk ? "Status / Quick action" : "Status"}</TableHead>
           <TableHead className="hidden w-36 lg:table-cell">Requested at</TableHead>
           <TableHead className="hidden w-36 xl:table-cell">Decided at</TableHead>
         </TableRow>
@@ -625,6 +711,7 @@ function ApprovalTable({
         {rows.map((row) => {
           const open = expanded.has(row.id);
           const panelID = `${prefix}-${row.id}`;
+          const argvPrefix = canAllowPrefix(row) ? row.suggested_argv_prefix?.trim() : "";
           return (
             <React.Fragment key={row.id}>
               <TableRow
@@ -632,6 +719,15 @@ function ApprovalTable({
                 className="cursor-pointer"
                 onClick={() => toggle(row.id)}
               >
+                {selectable ? (
+                  <TableCell onClick={(e) => e.stopPropagation()}>
+                    <Checkbox
+                      aria-label={`Select approval #${row.id}`}
+                      checked={selectedIds?.has(row.id) ?? false}
+                      onCheckedChange={(checked) => onToggleSelected?.(row.id, checked === true)}
+                    />
+                  </TableCell>
+                ) : null}
                 <TableCell>
                   <Button
                     variant="ghost"
@@ -651,6 +747,11 @@ function ApprovalTable({
                 <TableCell>
                   <code className="block truncate text-xs">{row.tool_name}</code>
                 </TableCell>
+                {showRisk ? (
+                  <TableCell>
+                    {row.risk_level ? <RiskBadge level={row.risk_level} /> : <span className="text-muted-foreground text-xs">—</span>}
+                  </TableCell>
+                ) : null}
                 <TableCell className="hidden md:table-cell">
                   <div className="flex flex-col gap-1">
                     <span className="truncate" title={originLabel(row)}>
@@ -667,8 +768,22 @@ function ApprovalTable({
                 <TableCell className="hidden xl:table-cell">
                   <code className="block truncate text-muted-foreground text-xs">{JSON.stringify(row.tool_input)}</code>
                 </TableCell>
-                <TableCell>
-                  <StatusBadge status={row.status} />
+                <TableCell onClick={showRisk && argvPrefix ? (e) => e.stopPropagation() : undefined}>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <StatusBadge status={row.status} />
+                    {showRisk && argvPrefix && onAllowPrefix ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-xs"
+                        disabled={busy}
+                        title={`Create argv allow rule for "${argvPrefix}" and approve`}
+                        onClick={() => void onAllowPrefix(row)}
+                      >
+                        Allow prefix
+                      </Button>
+                    ) : null}
+                  </div>
                 </TableCell>
                 <TableCell className="hidden whitespace-nowrap text-muted-foreground text-xs tabular-nums lg:table-cell">
                   {fmtShortDateTime(row.created_at)}
@@ -679,9 +794,15 @@ function ApprovalTable({
               </TableRow>
               {open ? (
                 <TableRow className="hover:bg-transparent has-aria-expanded:bg-transparent">
-                  <TableCell colSpan={columns} className="whitespace-normal p-0">
+                  <TableCell colSpan={effectiveColumns} className="whitespace-normal p-0">
                     <section id={panelID} aria-label={`Approval details #${row.id}`}>
-                      <ApprovalDetail row={row} busy={busy} decide={decide} revision={revision} />
+                      <ApprovalDetail
+                        row={row}
+                        busy={busy}
+                        decide={decide}
+                        onAllowPrefix={onAllowPrefix}
+                        revision={revision}
+                      />
                     </section>
                   </TableCell>
                 </TableRow>
@@ -706,6 +827,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   const [error, setError] = React.useState("");
   const [pendingError, setPendingError] = React.useState("");
   const [deciding, setDeciding] = React.useState(false);
+  const [selectedPendingIds, setSelectedPendingIds] = React.useState<Set<number>>(() => new Set());
   const [revision, setRevision] = React.useState(0);
   const request = React.useRef(0);
   const decisionLock = React.useRef(false);
@@ -801,6 +923,11 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
         prev.map((row) => (row.id === id ? { ...row, status: decision, decided_at: new Date().toISOString() } : row)),
       );
       setPendingRows((prev) => prev.filter((row) => row.id !== id));
+      setSelectedPendingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
       setRevision((v) => v + 1);
       toast.success(decision === "allowed" ? "Execution allowed" : "Execution denied");
       // Re-fetch counts and rows: a decided item may no longer match the filter.
@@ -814,6 +941,99 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
     }
   };
 
+  const batchDecide = async (decision: "allow" | "deny") => {
+    const ids = [...selectedPendingIds];
+    if (ids.length === 0 || decisionLock.current) return;
+    decisionLock.current = true;
+    setDeciding(true);
+    try {
+      await api.batchDecideApprovals(ids, decision);
+      request.current++;
+      const nextStatus = decision === "allow" ? "allowed" : "denied";
+      const decidedAt = new Date().toISOString();
+      const idSet = new Set(ids);
+      setRows((prev) =>
+        prev.map((row) => (idSet.has(row.id) ? { ...row, status: nextStatus, decided_at: decidedAt } : row)),
+      );
+      setPendingRows((prev) => prev.filter((row) => !idSet.has(row.id)));
+      setSelectedPendingIds(new Set());
+      setRevision((v) => v + 1);
+      toast.success(
+        decision === "allow"
+          ? `Approved ${ids.length} request${ids.length === 1 ? "" : "s"}`
+          : `Denied ${ids.length} request${ids.length === 1 ? "" : "s"}`,
+      );
+      await latestLoad.current(true);
+    } catch (e) {
+      toast.error((e as Error).message || "Batch approval failed");
+      await latestLoad.current(true);
+    } finally {
+      decisionLock.current = false;
+      setDeciding(false);
+    }
+  };
+
+  const allowPrefix: AllowPrefix = async (row) => {
+    const prefix = row.suggested_argv_prefix?.trim();
+    if (!prefix || decisionLock.current) return;
+    decisionLock.current = true;
+    setDeciding(true);
+    try {
+      await api.createInterceptRule({
+        name: `Allow ${prefix}`,
+        enabled: true,
+        priority: 100,
+        match_target: "tool_input",
+        match_type: "argv",
+        pattern: prefix,
+        action: "allow",
+        message: `Added from approval #${row.id}`,
+        timeout_enabled: false,
+        timeout_seconds: 60,
+        timeout_action: "deny",
+      });
+      await api.interceptDecide(row.id, "allowed");
+      request.current++;
+      const decidedAt = new Date().toISOString();
+      setRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, status: "allowed", decided_at: decidedAt } : r)));
+      setPendingRows((prev) => prev.filter((r) => r.id !== row.id));
+      setSelectedPendingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(row.id);
+        return next;
+      });
+      setRevision((v) => v + 1);
+      toast.success(`Approved and added argv rule for "${prefix}"`);
+      await latestLoad.current(true);
+    } catch (e) {
+      toast.error((e as Error).message || "Failed to allow prefix");
+      await latestLoad.current(true);
+    } finally {
+      decisionLock.current = false;
+      setDeciding(false);
+    }
+  };
+
+  const togglePendingSelected = React.useCallback((id: number, checked: boolean) => {
+    setSelectedPendingIds((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const togglePendingSelectedAll = React.useCallback((ids: number[], checked: boolean) => {
+    setSelectedPendingIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (checked) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }, []);
+
   const historyById = new Map(rows.map((row) => [row.id, row]));
   const pending: InterceptApprovalRow[] = pendingRows
     .filter((row) => !taskId || row.task_id === taskId)
@@ -824,6 +1044,20 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
       ...historyById.get(row.id),
       ...row,
     }));
+
+  const pendingIdKey = pending.map((r) => r.id).join(",");
+  React.useEffect(() => {
+    const validIds = new Set(pendingIdKey ? pendingIdKey.split(",").map(Number) : []);
+    setSelectedPendingIds((prev) => {
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [pendingIdKey]);
   const title = taskId ? "Interception approvals" : "Approval records";
   return (
     <div className="flex min-w-0 flex-col gap-5">
@@ -910,11 +1144,41 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
       ) : null}
       {pending.length ? (
         <section className="overflow-hidden rounded-xl border">
-          <div className="flex items-center gap-2 border-b bg-muted/40 px-4 py-3 font-medium text-sm">
-            <ShieldAlertIcon className="size-4" />
-            Pending ({pending.length})<span className="text-muted-foreground text-xs">Expand to allow or deny</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/40 px-4 py-3 text-sm">
+            <div className="flex items-center gap-2 font-medium">
+              <ShieldAlertIcon className="size-4" />
+              Pending ({pending.length})
+              <span className="font-normal text-muted-foreground text-xs">
+                Select rows for bulk actions or expand to review
+              </span>
+            </div>
+            {selectedPendingIds.size > 0 ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-muted-foreground text-xs tabular-nums">{selectedPendingIds.size} selected</span>
+                <Button size="sm" disabled={deciding} onClick={() => void batchDecide("allow")}>
+                  <CheckIcon data-icon="inline-start" />
+                  Approve selected
+                </Button>
+                <Button size="sm" variant="destructive" disabled={deciding} onClick={() => void batchDecide("deny")}>
+                  <XIcon data-icon="inline-start" />
+                  Deny selected
+                </Button>
+              </div>
+            ) : null}
           </div>
-          <ApprovalTable rows={pending} busy={deciding} decide={decide} revision={revision} label="Pending approvals" />
+          <ApprovalTable
+            rows={pending}
+            busy={deciding}
+            decide={decide}
+            onAllowPrefix={allowPrefix}
+            revision={revision}
+            label="Pending approvals"
+            selectable
+            showRisk
+            selectedIds={selectedPendingIds}
+            onToggleSelected={togglePendingSelected}
+            onToggleSelectedAll={togglePendingSelectedAll}
+          />
         </section>
       ) : null}
       <section className="overflow-hidden rounded-xl border">

@@ -74,13 +74,16 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Text
 	}
-	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	res := g.applyIntercept(ctx, ev, cmd)
+	if res.Decision != "block" {
+		g.record(ev.ToolName, "allow", "", cmd)
+	}
+	return res
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
 // Both rules and the fallback judge receive the complete tool input.
-func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
+func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) hook.Result {
 	if g.interceptor == nil {
 		return hook.Result{}
 	}
@@ -102,7 +105,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	case "deny":
 		// Observation: a deny hit does not block approval; record a single denied entry (visible on the history/task intercept page).
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
-		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
+		return g.block(ev.ToolName, systemBlockMessage(dec.Message), cmd)
 	case "allow":
 		// Record explicit rule and model approvals so review details remain auditable.
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
@@ -112,18 +115,59 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		// immediately without creating a pending record — avoids orphaned DB entries
 		// and makes execOne complete fast, reducing the race against drainSynthetic.
 		if ctx.Err() != nil {
-			return g.block(ev.ToolName, systemBlockMessage("Work cancelled; the platform safety control blocked execution"), "")
+			return g.block(ev.ToolName, systemBlockMessage("Work cancelled; the platform safety control blocked execution"), cmd)
 		}
 		convID := intercept.ConvIDFromContext(ctx)
 		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, systemBlockMessage("Human approval not granted (user rejected or approval timed out)"), "")
+			return g.block(ev.ToolName, systemBlockMessage("Human approval not granted (user rejected or approval timed out)"), cmd)
 		}
 		return hook.Result{}
 	}
 	return hook.Result{}
 }
 
-// systemBlockMessage frames an intercept block as an Sentry platform-governance
+// ValidateArgvRule validates an argv allow-rule pattern (JSON array or simple
+// shell command prefix) and refuses dangerous interpreters/wrappers.
+func ValidateArgvRule(pattern string) ([]string, error) {
+	return intercept.ValidateArgvRule(pattern)
+}
+
+// ExtractArgvPrefix extracts a safe argv prefix from a Bash command string for
+// 1-click allow rule creation.
+func ExtractArgvPrefix(cmd string) ([]string, error) {
+	return intercept.ExtractArgvPrefix(cmd)
+}
+
+// AlwaysAllowPrefix derives a safe argv prefix from a pending Bash tool call.
+func AlwaysAllowPrefix(toolName string, rawArgs []byte) ([]string, error) {
+	return intercept.AlwaysAllowPrefix(toolName, rawArgs)
+}
+
+// ScoreRisk computes the deterministic RiskReport for a tool call.
+func ScoreRisk(toolName string, rawArgs []byte) intercept.RiskReport {
+	return intercept.ScoreRisk(toolName, json.RawMessage(rawArgs))
+}
+
+// ComputeRiskLevel returns the deterministic risk level ("high", "medium", or "low")
+// for a tool invocation.
+func ComputeRiskLevel(toolName string, rawArgs []byte) string {
+	return intercept.ComputeRiskLevel(toolName, rawArgs)
+}
+
+const maxBlockReasonRunes = 4000
+
+func capBlockReason(s string) string {
+	n := 0
+	for i := range s {
+		if n == maxBlockReasonRunes {
+			return s[:i] + " …(truncated)"
+		}
+		n++
+	}
+	return s
+}
+
+// systemBlockMessage frames an intercept block as a Sentry platform-governance
 // decision so the agent does not mistake it for a target-side defense.
 //
 // The bare reasons ("this tool is forbidden" / "user rejected") read exactly like a WAF/403 on
@@ -137,7 +181,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 // model-facing tool_result carries this framing.
 func systemBlockMessage(reason string) string {
 	return "[Sentry Platform Control • Non-Target Defense] This call was intercepted by the platform. " +
-		"Reason: " + reason + ". This operation is forbidden."
+		"Reason: " + capBlockReason(reason) + ". This operation is forbidden."
 }
 
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)

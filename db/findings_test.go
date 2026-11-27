@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,161 @@ import (
 	"testing"
 	"time"
 )
+
+func TestValidReportState(t *testing.T) {
+	for _, s := range []string{
+		FindingReportNone, FindingReportSubmitted, FindingReportAccepted,
+		FindingReportRejected, FindingReportDuplicate,
+	} {
+		if !ValidReportState(s) {
+			t.Fatalf("%q should be valid", s)
+		}
+	}
+	for _, s := range []string{"", "confirmed", "pending", "SUBMITTED", "submitted "} {
+		if ValidReportState(s) {
+			t.Fatalf("%q should be invalid", s)
+		}
+	}
+	if ValidFindingStatus(FindingReportSubmitted) {
+		t.Fatal("submitted must not be a triage status")
+	}
+}
+
+func TestValidInterceptMatchType(t *testing.T) {
+	for _, mt := range []string{"string", "regex", "argv"} {
+		if !ValidInterceptMatchType(mt) {
+			t.Fatalf("match_type %q should be valid", mt)
+		}
+	}
+	for _, mt := range []string{"", "glob", "ARGV", "shell"} {
+		if ValidInterceptMatchType(mt) {
+			t.Fatalf("match_type %q should be invalid", mt)
+		}
+	}
+}
+
+func TestBulkUpdateFindingsStatusValidation(t *testing.T) {
+	var d DB
+	ctx := context.Background()
+
+	// Exceeding 500 IDs must fail before touching the database.
+	tooMany := make([]int64, MaxBulkFindingIDs+1)
+	for i := range tooMany {
+		tooMany[i] = int64(i + 1)
+	}
+	if _, err := d.BulkUpdateFindingsStatus(ctx, tooMany, FindingConfirmed, "", ""); err == nil {
+		t.Fatal("expected error for >500 ids")
+	}
+	if _, err := d.BulkUpdateFindingsStatus(ctx, []int64{1}, "", "", ""); err == nil {
+		t.Fatal("expected error when both status and reportState are empty")
+	}
+	if _, err := d.BulkUpdateFindingsStatus(ctx, []int64{1}, "bogus", "", ""); err == nil {
+		t.Fatal("expected error for invalid status")
+	}
+	if _, err := d.BulkUpdateFindingsStatus(ctx, []int64{1}, "", "bogus", ""); err == nil {
+		t.Fatal("expected error for invalid reportState")
+	}
+	if err := d.SetFindingReportState(1, "bogus"); err == nil {
+		t.Fatal("expected error for invalid SetFindingReportState")
+	}
+	if n, err := d.BulkUpdateFindingsStatus(ctx, nil, FindingConfirmed, "", ""); err != nil || n != 0 {
+		t.Fatalf("empty ids: n=%d err=%v, want (0, nil)", n, err)
+	}
+}
+
+func TestSetFindingStatusMirrorsNodePayloadAndBulkUpdate(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	tkA, err := d.CreateTaskWithOptions("bulk owner A", "goal", TaskCreateOptions{Owner: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tkA.ID)
+	tkB, err := d.CreateTaskWithOptions("bulk owner B", "goal", TaskCreateOptions{Owner: "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tkB.ID)
+
+	esA := d.Exploration(tkA.ExplorationID)
+	nodeA, err := esA.AddNode(KindFinding, map[string]any{"summary": "a", "severity": "high"}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fidA, err := d.AddFinding(tkA.ID, nodeA, "XSS", "A XSS", "high", "summary", "poc", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteFinding(fidA)
+
+	esB := d.Exploration(tkB.ExplorationID)
+	nodeB, err := esB.AddNode(KindFinding, map[string]any{"summary": "b", "severity": "medium"}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fidB, err := d.AddFinding(tkB.ID, nodeB, "IDOR", "B IDOR", "medium", "summary", "poc", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteFinding(fidB)
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM notification_events WHERE finding_id IN ($1,$2)`, fidA, fidB) })
+
+	// Single-row SetFindingStatus mirrors status onto exploration_nodes.payload.
+	if n, err := d.SetFindingStatus(fidA, FindingFalsePositive); err != nil || n != 1 {
+		t.Fatalf("SetFindingStatus: n=%d err=%v", n, err)
+	}
+	readPayload := func(nodeID int64) map[string]any {
+		t.Helper()
+		var raw []byte
+		if err := d.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1`, nodeID).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	if p := readPayload(nodeA); p["status"] != FindingFalsePositive {
+		t.Fatalf("node payload status=%v, want %q", p["status"], FindingFalsePositive)
+	}
+
+	// SetFindingReportState mirrors report_state without mutating status or emitting notifications.
+	if err := d.SetFindingReportState(fidA, FindingReportSubmitted); err != nil {
+		t.Fatalf("SetFindingReportState: %v", err)
+	}
+	if err := d.SetFindingReportState(-1, FindingReportSubmitted); !errors.Is(err, ErrFindingNotFound) {
+		t.Fatalf("missing finding error=%v, want ErrFindingNotFound", err)
+	}
+	if p := readPayload(nodeA); p["report_state"] != FindingReportSubmitted {
+		t.Fatalf("node payload report_state=%v, want %q", p["report_state"], FindingReportSubmitted)
+	}
+
+	// BulkUpdateFindingsStatus with ownerFilter="alice" updates only fidA, not fidB.
+	n, err := d.BulkUpdateFindingsStatus(context.Background(), []int64{fidA, fidB, fidA}, FindingConfirmed, FindingReportAccepted, "alice")
+	if err != nil || n != 1 {
+		t.Fatalf("BulkUpdateFindingsStatus(alice): n=%d err=%v, want (1, nil)", n, err)
+	}
+	fA, _ := d.GetFinding(fidA)
+	fB, _ := d.GetFinding(fidB)
+	if fA.Status != FindingConfirmed || fA.ReportState != FindingReportAccepted {
+		t.Fatalf("fidA=%+v, want confirmed/accepted", fA)
+	}
+	if fB.Status != FindingPending || fB.ReportState != FindingReportNone {
+		t.Fatalf("fidB modified despite ownerFilter: %+v", fB)
+	}
+	if p := readPayload(nodeA); p["status"] != FindingConfirmed || p["report_state"] != FindingReportAccepted {
+		t.Fatalf("nodeA payload after bulk update: %+v", p)
+	}
+	var events int
+	if err := d.QueryRow(`SELECT count(*) FROM notification_events WHERE finding_id=$1`, fidA).Scan(&events); err != nil || events != 1 {
+		t.Fatalf("notification events for fidA=%d (err=%v), want 1", events, err)
+	}
+}
 
 // TestDeleteFinding verifies deleting a finding removes both the findings row and its
 // originating exploration node (kind='finding').

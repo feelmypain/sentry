@@ -435,17 +435,22 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Status    *string `json:"status"`
-		Severity  *string `json:"severity"`
-		Name      *string `json:"name"`
-		VulnClass *string `json:"vulnclass"`
+		Status      *string `json:"status"`
+		ReportState *string `json:"report_state"`
+		Severity    *string `json:"severity"`
+		Name        *string `json:"name"`
+		VulnClass   *string `json:"vulnclass"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil {
-		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass")
+	if body.Status == nil && body.ReportState == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil {
+		writeErr(w, 400, "nothing to update: provide status/report_state/severity/name/vulnclass")
+		return
+	}
+	if body.ReportState != nil && !db.ValidReportState(*body.ReportState) {
+		writeErr(w, 400, "bad report_state: "+*body.ReportState)
 		return
 	}
 	if body.Status != nil {
@@ -467,6 +472,12 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		}
 		if !notified && from != *body.Status {
 			log.Printf("[notify] status-change event not registered finding=%d %s→%s (status already updated)", id, from, *body.Status)
+		}
+	}
+	if body.ReportState != nil {
+		if err := s.m.pg.SetFindingReportState(id, *body.ReportState); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
 	}
 	if body.Severity != nil {
@@ -516,6 +527,89 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, findingFromDB(f, s.resolveAssetIDs(f.AssetIDs)))
+}
+
+// bulkUpdateFindingsStatus applies a triage status and/or bounty report_state
+// update to up to db.MaxBulkFindingIDs (500) findings in a single transaction,
+// scoped to the caller's ownership boundary.
+func (s *Server) bulkUpdateFindingsStatus(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IDs         []json.RawMessage `json:"ids"`
+		Status      string            `json:"status"`
+		ReportState string            `json:"report_state"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
+		return
+	}
+	body.Status = strings.TrimSpace(body.Status)
+	body.ReportState = strings.TrimSpace(body.ReportState)
+	if body.Status == "" && body.ReportState == "" {
+		writeErr(w, http.StatusBadRequest, "provide at least one of status or report_state")
+		return
+	}
+	if body.Status != "" && !db.ValidFindingStatus(body.Status) {
+		writeErr(w, http.StatusBadRequest, "bad status: "+body.Status)
+		return
+	}
+	if body.ReportState != "" && !db.ValidReportState(body.ReportState) {
+		writeErr(w, http.StatusBadRequest, "bad report_state: "+body.ReportState)
+		return
+	}
+	if len(body.IDs) == 0 {
+		writeErr(w, http.StatusBadRequest, "ids must not be empty")
+		return
+	}
+	if len(body.IDs) > db.MaxBulkFindingIDs {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("at most %d finding ids per batch", db.MaxBulkFindingIDs))
+		return
+	}
+	seen := make(map[int64]bool, len(body.IDs))
+	ids := make([]int64, 0, len(body.IDs))
+	for _, raw := range body.IDs {
+		var id int64
+		if err := json.Unmarshal(raw, &id); err != nil {
+			var asStr string
+			if serr := json.Unmarshal(raw, &asStr); serr != nil {
+				writeErr(w, http.StatusBadRequest, "invalid finding id in ids")
+				return
+			}
+			parsed, perr := strconv.ParseInt(strings.TrimSpace(asStr), 10, 64)
+			if perr != nil {
+				writeErr(w, http.StatusBadRequest, "invalid finding id: "+asStr)
+				return
+			}
+			id = parsed
+		}
+		if id <= 0 {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid finding id: %d", id))
+			return
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	updated, err := pg.BulkUpdateFindingsStatus(r.Context(), ids, body.Status, body.ReportState, ownerScope(r))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp := map[string]any{
+		"updated": updated,
+		"ids":     ids,
+	}
+	if body.Status != "" {
+		resp["status"] = body.Status
+	}
+	if body.ReportState != "" {
+		resp["report_state"] = body.ReportState
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // deleteFinding removes a finding (findings row + originating exploration node).

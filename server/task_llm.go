@@ -14,6 +14,7 @@ import (
 
 	"github.com/feelmypain/sentry/agent"
 	"github.com/feelmypain/sentry/db"
+	"github.com/feelmypain/sentry/llmpool"
 	"github.com/feelmypain/sentry/llmrec"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
@@ -86,10 +87,11 @@ func isQuotaExhaustedError(err error) bool {
 }
 
 type taskLLMSelection struct {
-	task      *Task
-	profileID int64
-	revision  int64
-	provider  llm.Provider
+	task            *Task
+	profileID       int64
+	healthProfileID int64 // llm_profiles.id for breaker health recording (0 = env/untracked)
+	revision        int64
+	provider        llm.Provider
 	// retry holds the retry parameters resolved from the selected profile (profile override →
 	// global policy → built-in default). Same-provider safe-window retries follow it, so
 	// switching profiles also switches the retry cadence.
@@ -97,9 +99,10 @@ type taskLLMSelection struct {
 }
 
 type taskLLMStreamHooks struct {
-	current    func() (taskLLMSelection, error)
-	exhaust    func(taskLLMSelection, error) (db.TaskLLMTransition, error)
-	transition func(taskLLMSelection, db.TaskLLMTransition, error)
+	current      func() (taskLLMSelection, error)
+	exhaust      func(taskLLMSelection, error) (db.TaskLLMTransition, error)
+	transition   func(taskLLMSelection, db.TaskLLMTransition, error)
+	recordHealth func(context.Context, taskLLMSelection, error)
 }
 
 // userDefaultProfileID resolves an account's assigned default LLM profile via
@@ -169,6 +172,9 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	sel := taskLLMSelection{task: t, revision: state.ChainRevision}
 	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		sel.provider, sel.retry = prov, cfg.Retry
+		if id := r.s.effectiveProfileForAgent(r.agentKey, nil); id != nil {
+			sel.healthProfileID = *id
+		}
 		return sel, nil
 	}
 	if len(state.ProfileIDs) > 0 {
@@ -176,6 +182,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
 		sel.profileID = *state.ActiveID
+		sel.healthProfileID = *state.ActiveID
 		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
@@ -185,6 +192,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	}
 	if uid := r.s.userDefaultProfileID(owner); uid != nil {
 		if prov, cfg, ok := r.s.providerForProfile(*uid); ok {
+			sel.healthProfileID = *uid
 			sel.provider, sel.retry = r.s.poolForBinding(*uid, prov, cfg), cfg.Retry
 			return sel, nil
 		}
@@ -193,6 +201,9 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	if !ok {
 		return sel, fmt.Errorf("task %s has no available fallback LLM provider", r.taskID)
 	}
+	r.s.cfgMu.Lock()
+	sel.healthProfileID = r.s.llmHealthProfileID
+	r.s.cfgMu.Unlock()
 	sel.provider, sel.retry = prov, cfg.Retry
 	return sel, nil
 }
@@ -268,6 +279,16 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 		transition: func(selection taskLLMSelection, transition db.TaskLLMTransition, cause error) {
 			r.s.emitTaskLLMTransition(selection.task, transition, cause)
 		},
+		recordHealth: func(ctx context.Context, selection taskLLMSelection, callErr error) {
+			if r.s == nil || r.s.llmHealth == nil || selection.healthProfileID <= 0 {
+				return
+			}
+			// A failover pool already records per-member health internally; avoid double counting.
+			if _, isPool := selection.provider.(*llmpool.Pool); isPool {
+				return
+			}
+			r.s.llmHealth.Record(ctx, selection.healthProfileID, callErr)
+		},
 	}
 }
 
@@ -316,7 +337,13 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			break
 		}
 		if callErr == nil {
+			if hooks.recordHealth != nil {
+				hooks.recordHealth(ctx, selection, nil)
+			}
 			return msg, sr, usage, nil
+		}
+		if ctx.Err() == nil && hooks.recordHealth != nil {
+			hooks.recordHealth(ctx, selection, callErr)
 		}
 		// profileID=0: explicit chain was cleared; non-quota error: pass through. Neither changes the task failover state.
 		if selection.profileID == 0 || !isQuotaExhaustedError(callErr) {
@@ -391,12 +418,18 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				break
 			}
 			if streamErr == nil {
+				if hooks.recordHealth != nil {
+					hooks.recordHealth(ctx, selection, nil)
+				}
 				for _, buffered := range pending {
 					if !yield(buffered, nil) {
 						return
 					}
 				}
 				return
+			}
+			if ctx.Err() == nil && hooks.recordHealth != nil {
+				hooks.recordHealth(ctx, selection, streamErr)
 			}
 			// profileID=0 means the explicit chain was cleared while this stable task
 			// bundle was still in use. Agent/global fallback errors follow the legacy

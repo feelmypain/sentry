@@ -731,6 +731,9 @@ func decodeStrMap(raw json.RawMessage) map[string]string {
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &out)
 	}
+	if out == nil {
+		out = map[string]string{}
+	}
 	return out
 }
 
