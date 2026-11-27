@@ -70,13 +70,58 @@ Sentry runs LLM-driven reconnaissance, threat modeling, asset discovery, vulnera
 
 | Deployment path | Required | Optional |
 | --- | --- | --- |
-| **Docker (recommended)** | Docker Engine 24+ and Docker Compose v2 | Prebuilt image via `SENTRY_IMAGE` in `.env` |
+| **Docker (recommended)** | Docker Engine 24+ and Docker Compose v2 | Prebuilt multi-arch image (`ghcr.io/feelmypain/sentry:latest`, `amd64`/`arm64`) |
 | **Prebuilt binary** | PostgreSQL 16+ | Chromium / Playwright CLI for browser-based skills |
 | **Build from source** | PostgreSQL 16+, Go 1.26+, Node.js 22+ | `rsync`, `zip` (for `./build.sh --release`) |
 
-You also need at least one LLM API key (Anthropic, OpenAI, or any OpenAI/Anthropic-compatible endpoint), passed via environment variables or configured in the web console under **Platform > Models**.
+You also need at least one LLM provider (Anthropic, OpenAI, an OpenAI/Anthropic-compatible endpoint, or a local keyless Ollama instance), passed via environment variables or configured in the web console under **Platform > Models**.
 
-### Option 1: Interactive installer (recommended)
+### Option 1: Docker Compose with prebuilt image (recommended)
+
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry at `ghcr.io/feelmypain/sentry:latest` (plus `main`, `sha-*`, and `v*` release tags). You can deploy without cloning or building from source:
+
+```bash
+mkdir sentry && cd sentry
+curl -fsSLO https://raw.githubusercontent.com/feelmypain/sentry/main/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/feelmypain/sentry/main/.env.example
+cp .env.example .env
+# Edit .env and set POSTGRES_PASSWORD (plus optional LLM keys)
+docker compose up -d
+```
+
+Verify startup:
+
+```bash
+docker compose ps
+curl -fsS http://localhost:8787/api/ready
+```
+
+The container image bundles the Go binary, embedded web console, built-in playbooks (`/app/skills`), Playwright Chromium, and standard recon CLI tools. `./data` (signing key, SQLite traffic index, workspaces) is bind-mounted so state persists across upgrades; uncomment `./skills:/app/skills` in `docker-compose.yml` only if you want to override the bundled playbooks locally.
+
+To build the image locally instead of pulling from GHCR:
+
+```bash
+git clone https://github.com/feelmypain/sentry.git
+cd sentry
+cp .env.example .env
+docker compose up -d --build
+```
+
+Standalone `docker run` against an existing PostgreSQL instance:
+
+```bash
+docker run -d --name sentry \
+  -p 8787:8787 -p 127.0.0.1:8788:8788 \
+  --add-host=host.docker.internal:host-gateway \
+  -e SENTRY_PG_DSN="postgres://sentry:change-me@host.docker.internal:5432/sentry?sslmode=disable" \
+  -v "$(pwd)/data:/app/data" \
+  --restart unless-stopped \
+  ghcr.io/feelmypain/sentry:latest
+```
+
+To use a host-local Ollama server from Docker, set `SENTRY_LLM_PROVIDER=ollama`, `SENTRY_LLM_BASE_URL=http://host.docker.internal:11434/v1`, and `SENTRY_LLM_PRIVATE_ENDPOINTS=host.docker.internal:11434`.
+
+### Option 2: Interactive installer
 
 ```bash
 git clone https://github.com/feelmypain/sentry.git
@@ -85,27 +130,8 @@ cd sentry
 ```
 
 The installer walks through either path:
-- **1) All-in-Docker**: checks for Docker (offers installation on Linux), generates `.env` with a random or custom `POSTGRES_PASSWORD` and optional `ANTHROPIC_API_KEY`, builds the container image, and starts PostgreSQL + Sentry on `http://localhost:8787`.
+- **1) All-in-Docker**: checks for Docker (offers installation on Linux), generates `.env` with a random or custom `POSTGRES_PASSWORD` and optional `ANTHROPIC_API_KEY`, pulls `ghcr.io/feelmypain/sentry:latest` (or builds locally if `SENTRY_IMAGE` is blank), and starts PostgreSQL + Sentry on `http://localhost:8787`.
 - **2) Local single-binary build**: connects to an existing PostgreSQL instance or starts a `postgres:16-alpine` container, writes `config.json`, compiles the embedded UI + Go binary, and starts `./sentry`.
-
-### Option 2: Docker Compose
-
-```bash
-git clone https://github.com/feelmypain/sentry.git
-cd sentry
-cp .env.example .env
-# Edit .env and set POSTGRES_PASSWORD (plus optional LLM keys)
-docker compose up -d --build
-```
-
-Verify startup:
-
-```bash
-docker compose ps
-curl -fsS http://localhost:8787/api/health
-```
-
-The multi-stage `Dockerfile` compiles the web UI and Go binary natively and bundles Playwright Chromium plus standard recon CLI tools. To pull a prebuilt image instead of building locally, set `SENTRY_IMAGE=ghcr.io/feelmypain/sentry:latest` in `.env` and run `docker compose pull && docker compose up -d`. `./data` (signing key, traffic index, workspaces) and `./skills` are bind-mounted so state survives rebuilds.
 
 ### Option 3: Prebuilt release binary
 
@@ -155,7 +181,7 @@ To build cross-platform release archives into `dist/`:
 ## First-run setup
 
 1. **Create the owner password**: Open `http://localhost:8787`. On first launch, Sentry redirects to `/setup` to create a password (at least 8 characters) for the default `Sentry` owner account, then redirects to `/login`.
-2. **Add and test an LLM profile**: Open **Platform > Models**, click **Add profile**, pick the wire format (`anthropic`, `openai`, or `openai-responses`), enter the base URL, API key, and model ID, and click **Test** before activating it. Add additional profiles with descending priorities to configure automatic failover.
+2. **Add and test an LLM profile**: Open **Platform > Models**, click **Add profile**, pick the wire format (`anthropic`, `openai`, `openai-responses`, or `ollama`), enter the base URL, API key (not needed for `ollama`), and model ID, and click **Test** before activating it. Add additional profiles with descending priorities to configure automatic failover.
 3. **Review guardrails**: Open **Guardrails > Rules** to inspect built-in allow/deny rules (including destructive HTTP/CLI safeguards) and optionally enable LLM-assisted fallback review under **Guardrails > Approvals**.
 4. **Run your first task**: Open **Operations > Tasks**, click **New task**, enter the authorized target scope (domains, URLs, IPs, or CIDRs) and assessment objective, and start the task. Track sessions, exploration graph, findings, and the **Threat & Coverage** ledger from the task detail page.
 5. **Traffic proxy and team access (optional)**:
@@ -170,9 +196,9 @@ Database migrations run idempotently on startup (`db/schema.sql`), preserving Po
 - **Update script**: Run `./update.sh` to pull the latest source and update either the Docker deployment or local binary.
 - **Manual Docker update**:
   ```bash
-  git pull && docker compose up -d --build sentry
-  # Or, if SENTRY_IMAGE points at a registry image in .env:
   docker compose pull sentry && docker compose up -d sentry
+  # Or, if building locally from source:
+  git pull && docker compose up -d --build sentry
   ```
 
 ## Configuration
@@ -202,9 +228,12 @@ Configure PostgreSQL in `config.json` (or override via `SENTRY_PG_DSN`):
 | `SENTRY_CONFIG` | Path to `config.json` (default: `./config.json`) |
 | `SENTRY_SKILL_DIR` | Skills directory override (default: `./skills` next to the binary) |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | Seed provider API keys if no profile is configured in the DB yet |
-| `SENTRY_LLM_PROVIDER` / `SENTRY_LLM_MODEL` | Default provider format and model override on startup |
+| `SENTRY_LLM_PROVIDER` / `SENTRY_LLM_MODEL` | Default provider format (`anthropic`, `openai`, `openai-responses`, `ollama`) and model override on startup |
 | `SENTRY_LLM_BASE_URL` / `SENTRY_LLM_PROXY` | Custom API endpoint and outbound proxy for LLM requests |
-| `SENTRY_IMAGE` | Docker Compose image override (empty builds locally from `Dockerfile`) |
+| `SENTRY_LLM_PRIVATE_ENDPOINTS` | Comma-separated `host:port` allow-list for private/loopback LLM endpoints (e.g. `host.docker.internal:11434`) |
+| `SENTRY_NOISE_PROFILE` | Target egress governor profile (`off`, `quiet`, `balanced`, `aggressive`) |
+| `SENTRY_TARGET_USER_AGENT` | Optional default `User-Agent` header injected on target-facing egress requests |
+| `SENTRY_IMAGE` | Docker Compose image override (default: `ghcr.io/feelmypain/sentry:latest`; clear and pass `--build` to build locally) |
 | `SENTRY_NOTIFY_ALLOW_LOCAL` | Set to `1` to allow notification delivery to loopback / link-local addresses |
 
 ### Runtime flags

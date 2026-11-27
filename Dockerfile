@@ -4,6 +4,9 @@
 # $BUILDPLATFORM (no QEMU compilation on multi-arch builds), then packages the stripped
 # single binary into a runtime image with Playwright and common CLI tools.
 #
+# Prebuilt multi-arch image:
+#   docker pull ghcr.io/feelmypain/sentry:latest
+#
 # Local build:
 #   docker build -t sentry:local .
 #   # or: docker compose up -d --build
@@ -56,5 +59,12 @@ COPY skills/ /app/skills/
 # data/ (SQLite + jwt.key + user workspaces) persistence point
 VOLUME ["/app/data"]
 EXPOSE 8787 8788
+LABEL org.opencontainers.image.title="Sentry" \
+      org.opencontainers.image.description="Autonomous security testing console built in Go and Next.js" \
+      org.opencontainers.image.source="https://github.com/feelmypain/sentry" \
+      org.opencontainers.image.url="https://github.com/feelmypain/sentry" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8787/api/ready >/dev/null || exit 1
 ENTRYPOINT ["/app/start.sh"]
 CMD ["-addr", ":8787", "-proxy", ":8788"]
